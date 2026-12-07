@@ -1,0 +1,252 @@
+# Setup: connect GitHub Actions to Azure with OIDC
+
+This guide creates the identity that the pipeline uses to deploy, **without
+storing any password, client secret or certificate anywhere**. GitHub proves who
+it is with a short-lived OpenID Connect (OIDC) token, and Microsoft Entra ID
+exchanges that token for an Azure access token only when the request comes from
+this repository, in one of the situations you explicitly allow.
+
+All commands are for **Windows PowerShell** (5.1 or 7). Run them in one session,
+top to bottom, because later steps reuse variables defined in earlier ones.
+
+> **Shortcut.** `scripts\bootstrap.ps1` performs steps 2 to 8 for you:
+>
+> ```powershell
+> .\scripts\bootstrap.ps1 -SubscriptionId <subscription-guid> -GitHubRepo <owner>/<repo> -ConfigureGitHub
+> ```
+>
+> Read on if you prefer to understand and run each step yourself.
+
+## Contents
+
+1. [Prerequisites](#1-prerequisites)
+2. [Sign in and set variables](#2-sign-in-and-set-variables)
+3. [Register resource providers](#3-register-resource-providers)
+4. [Create the resource groups](#4-create-the-resource-groups)
+5. [Create the app registration](#5-create-the-app-registration)
+6. [Add the federated credentials](#6-add-the-federated-credentials)
+7. [Grant access to the resource groups](#7-grant-access-to-the-resource-groups)
+8. [Configure the GitHub repository](#8-configure-the-github-repository)
+9. [Run the first deployment](#9-run-the-first-deployment)
+10. [Troubleshooting](#10-troubleshooting)
+
+## 1. Prerequisites
+
+| Requirement | Why |
+| --- | --- |
+| An Azure subscription where you are **Owner** (or Contributor plus User Access Administrator) | You create resource groups and role assignments. |
+| Permission to create app registrations in Microsoft Entra ID | Allowed for every user by default; some organizations restrict it. |
+| [Azure CLI](https://aka.ms/installazurecliwindows) 2.60 or later | Runs every `az` command below. |
+| [GitHub CLI](https://cli.github.com) (optional) | Sets the secrets from the terminal. You can use the website instead. |
+| Admin access to the GitHub repository | Needed to add secrets and environments. |
+
+Check the tools:
+
+```powershell
+az version
+gh --version
+```
+
+## 2. Sign in and set variables
+
+Replace the placeholder values. Nothing here is written to the repository.
+
+```powershell
+$SubscriptionId = "<subscription-guid>"
+$GitHubRepo     = "<owner>/<repo>"      # for example: octocat/azure-deploy-pipeline
+$Location       = "eastus2"
+$ProjectName    = "adp"                 # must match projectName in infra/main.bicep
+$AppName        = "github-azure-deploy-pipeline"
+```
+
+```powershell
+az login
+az account set --subscription $SubscriptionId
+$TenantId = az account show --query tenantId --output tsv
+```
+
+## 3. Register resource providers
+
+A subscription has to opt in to each Azure service once. Registration is free.
+
+```powershell
+$providers = "Microsoft.App", "Microsoft.ContainerRegistry", "Microsoft.DBforPostgreSQL",
+             "Microsoft.KeyVault", "Microsoft.OperationalInsights", "Microsoft.Insights",
+             "Microsoft.ManagedIdentity", "Microsoft.Consumption"
+
+foreach ($provider in $providers) {
+    az provider register --namespace $provider
+}
+```
+
+## 4. Create the resource groups
+
+One resource group per environment. The pipeline is only ever given access to
+these two groups, never to the whole subscription.
+
+```powershell
+az group create --name "rg-$ProjectName-staging" --location $Location --tags project=azure-deploy-pipeline environment=staging
+az group create --name "rg-$ProjectName-prod"    --location $Location --tags project=azure-deploy-pipeline environment=prod
+```
+
+If you choose other names, store them later as the repository **variables**
+`STAGING_RESOURCE_GROUP` and `PROD_RESOURCE_GROUP`.
+
+## 5. Create the app registration
+
+The app registration is the identity of the pipeline; the service principal is
+its presence in your tenant, the thing that roles are assigned to.
+
+```powershell
+$ClientId    = az ad app create --display-name $AppName --query appId --output tsv
+$PrincipalId = az ad sp create --id $ClientId --query id --output tsv
+```
+
+Do **not** create a client secret. None is needed.
+
+## 6. Add the federated credentials
+
+A federated credential tells Entra ID: "trust tokens issued by GitHub whose
+`subject` is exactly this". The workflows produce three different subjects, so
+three credentials are needed:
+
+| Credential | Subject | Used by |
+| --- | --- | --- |
+| `github-env-staging` | `repo:<owner>/<repo>:environment:staging` | Deploy to staging |
+| `github-env-production` | `repo:<owner>/<repo>:environment:production` | Deploy to production |
+| `github-pull-request` | `repo:<owner>/<repo>:pull_request` | What-if on pull requests |
+
+A job that declares `environment: staging` always gets the `environment:staging`
+subject, regardless of the branch. That is why there is no `ref:refs/heads/main`
+credential: pushing to `main` alone is not enough to obtain a token, the job
+must also pass the environment's protection rules.
+
+The JSON is written to a temporary file because inline JSON quoting is fragile
+in Windows PowerShell.
+
+```powershell
+$credentials = @(
+    @{ name = "github-env-staging";    subject = "repo:${GitHubRepo}:environment:staging" },
+    @{ name = "github-env-production"; subject = "repo:${GitHubRepo}:environment:production" },
+    @{ name = "github-pull-request";   subject = "repo:${GitHubRepo}:pull_request" }
+)
+
+foreach ($credential in $credentials) {
+    $file = Join-Path $env:TEMP "federated-credential.json"
+
+    @{
+        name      = $credential.name
+        issuer    = "https://token.actions.githubusercontent.com"
+        subject   = $credential.subject
+        audiences = @("api://AzureADTokenExchange")
+    } | ConvertTo-Json | Set-Content -Path $file -Encoding ascii
+
+    az ad app federated-credential create --id $ClientId --parameters "@$file"
+    Remove-Item $file
+}
+```
+
+Verify:
+
+```powershell
+az ad app federated-credential list --id $ClientId --query "[].{name:name, subject:subject}" --output table
+```
+
+## 7. Grant access to the resource groups
+
+Two roles, both scoped to the two resource groups only:
+
+- **Contributor** creates and updates the resources.
+- **Role Based Access Control Administrator** is required because the Bicep
+  template itself assigns roles (`AcrPull`, `Key Vault Secrets User`) to the
+  application's managed identity.
+
+```powershell
+foreach ($environment in "staging", "prod") {
+    $scope = "/subscriptions/$SubscriptionId/resourceGroups/rg-$ProjectName-$environment"
+
+    foreach ($role in "Contributor", "Role Based Access Control Administrator") {
+        az role assignment create --assignee-object-id $PrincipalId --assignee-principal-type ServicePrincipal --role $role --scope $scope
+    }
+}
+```
+
+## 8. Configure the GitHub repository
+
+### Secrets
+
+The three IDs are identifiers, not credentials: on their own they grant nothing.
+They are still stored as secrets so they stay out of the repository and are
+masked in logs.
+
+```powershell
+gh secret set AZURE_CLIENT_ID       --repo $GitHubRepo --body $ClientId
+gh secret set AZURE_TENANT_ID       --repo $GitHubRepo --body $TenantId
+gh secret set AZURE_SUBSCRIPTION_ID --repo $GitHubRepo --body $SubscriptionId
+```
+
+Optional, enables the budget and its e-mail alerts:
+
+```powershell
+gh secret set BUDGET_CONTACT_EMAIL --repo $GitHubRepo --body "<you@example.com>"
+```
+
+Without the GitHub CLI, add them under **Settings > Secrets and variables >
+Actions > New repository secret**. Print the values to copy with:
+
+```powershell
+$ClientId, $TenantId, $SubscriptionId
+```
+
+Until `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` all
+exist, the deploy jobs and the what-if step are skipped on purpose.
+
+### Environments and the manual approval
+
+Create both environments:
+
+```powershell
+gh api --method PUT "repos/$GitHubRepo/environments/staging"
+gh api --method PUT "repos/$GitHubRepo/environments/production"
+```
+
+Then make production wait for a person. This protection rule **is** the manual
+approval; without it production deploys right after staging.
+
+1. Open **Settings > Environments > production**.
+2. Enable **Required reviewers** and add yourself (and/or your team).
+3. Optionally enable **Prevent self-review** and limit **Deployment branches**
+   to `main`.
+4. Save the protection rules.
+
+Environment names are part of the federated credential subjects. If you rename
+an environment, update the credential from step 6 too.
+
+## 9. Run the first deployment
+
+```powershell
+gh workflow run deploy.yml --repo $GitHubRepo
+gh run watch --repo $GitHubRepo
+```
+
+Or push any change to `main`. The run:
+
+1. repeats the CI checks;
+2. deploys the infrastructure to staging, builds and pushes the image, deploys
+   the app and calls `/health/ready`;
+3. pauses at **Deploy to production** until a reviewer approves it.
+
+The first run takes around 10 to 15 minutes per environment, mostly PostgreSQL.
+
+## 10. Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `AADSTS70021` / `AADSTS700213`: no matching federated identity record | The token subject does not match any credential. Compare the subject printed in the failed login step with step 6: repository name, environment name and letter case must match exactly. |
+| Deploy jobs show as **skipped** | One of the three `AZURE_*` secrets is missing. This is the intended safe default. |
+| `AuthorizationFailed` on `Microsoft.Authorization/roleAssignments/write` | The *Role Based Access Control Administrator* assignment from step 7 is missing, or has not propagated yet (wait a minute and re-run). |
+| Production deploys without asking | The `production` environment has no required reviewers (step 8). |
+| `LocationIsOfferRestricted` for PostgreSQL | The region is not available to your subscription type. Recreate the resource groups in another region. |
+| Budget deployment fails | Some offer types (certain credit-based or sponsored subscriptions) do not support budgets. Remove the `BUDGET_CONTACT_EMAIL` secret to skip it. |
+| Container App cannot pull the image or read the Key Vault secret on the very first run | Role assignments can take a few minutes to propagate. Re-run the failed job. |
+| Vault name already in use after `destroy.ps1` | The vault is soft-deleted. Purge it (`az keyvault purge --name <name>`), or for a purge-protected vault recover it with `az keyvault recover --name <name>`. |
