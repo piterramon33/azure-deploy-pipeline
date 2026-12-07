@@ -1,0 +1,135 @@
+name: CI
+
+# Runs on every pull request, and is reused by deploy.yml so that the exact
+# same checks gate a deployment.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.13"
+  STAGING_RESOURCE_GROUP: ${{ vars.STAGING_RESOURCE_GROUP || 'rg-adp-staging' }}
+  PROD_RESOURCE_GROUP: ${{ vars.PROD_RESOURCE_GROUP || 'rg-adp-prod' }}
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest
+
+  image:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Build only: proves the Dockerfile works. Nothing is pushed from CI.
+      - run: docker build --tag api:ci .
+
+  bicep:
+    name: Bicep build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint and compile the template
+        run: |
+          az bicep install
+          az bicep version
+          az bicep lint --file infra/main.bicep
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+      - name: Compile the parameter files
+        run: |
+          for env in staging prod; do
+            az bicep build-params --file "infra/parameters/$env.bicepparam" --stdout > /dev/null
+          done
+
+  what-if:
+    name: What-if (${{ matrix.environment }})
+    # Pull requests only, and never for forks (they do not receive secrets).
+    if: github.event_name == 'pull_request'
+    needs: bicep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # required to request the OIDC token for azure/login
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [staging, prod]
+    env:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      BUDGET_CONTACT_EMAIL: ${{ secrets.BUDGET_CONTACT_EMAIL }}
+    steps:
+      # The "secrets" context is not available in "if:", so the secret is
+      # mapped to an environment variable and tested from there.
+      - name: Check Azure configuration
+        id: gate
+        run: |
+          if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_TENANT_ID" ] && [ -n "$AZURE_SUBSCRIPTION_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Azure secrets are not configured; what-if skipped. See docs/setup.md."
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.gate.outputs.configured == 'true'
+
+      - name: Azure login (OIDC)
+        if: steps.gate.outputs.configured == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: What-if
+        if: steps.gate.outputs.configured == 'true'
+        env:
+          RESOURCE_GROUP: ${{ matrix.environment == 'prod' && env.PROD_RESOURCE_GROUP || env.STAGING_RESOURCE_GROUP }}
+          # Placeholder so the preview includes the Container App as well.
+          CONTAINER_IMAGE: mcr.microsoft.com/k8se/quickstart:latest
+        run: |
+          status=0
+          az deployment group what-if \
+            --resource-group "$RESOURCE_GROUP" \
+            --parameters "infra/parameters/${{ matrix.environment }}.bicepparam" \
+            > what-if.txt 2>&1 || status=$?
+          cat what-if.txt
+          {
+            echo "### What-if: ${{ matrix.environment }}"
+            echo '```'
+            cat what-if.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
