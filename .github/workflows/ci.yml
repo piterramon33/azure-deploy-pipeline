@@ -72,7 +72,9 @@ jobs:
           done
 
   what-if:
-    name: What-if (${{ matrix.environment }})
+    # Static name: GitHub appends the matrix value itself ("What-if (staging)"),
+    # and a skipped job, whose matrix is never expanded, still reads "What-if".
+    name: What-if
     # Pull requests only, and never for forks (they do not receive secrets).
     if: github.event_name == 'pull_request'
     needs: bicep
