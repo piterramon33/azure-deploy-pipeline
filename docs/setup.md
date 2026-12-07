@@ -185,7 +185,10 @@ gh secret set AZURE_TENANT_ID       --repo $GitHubRepo --body $TenantId
 gh secret set AZURE_SUBSCRIPTION_ID --repo $GitHubRepo --body $SubscriptionId
 ```
 
-Optional, enables the budget and its e-mail alerts:
+Optional, enables the budget and its e-mail alerts. Before the first deployment,
+set `budgetStartDate` in both files under `infra/parameters/` to the first day
+of the current month (Azure may reject a start date in a past month), and do
+not change it afterwards:
 
 ```powershell
 gh secret set BUDGET_CONTACT_EMAIL --repo $GitHubRepo --body "<you@example.com>"
@@ -229,7 +232,9 @@ gh workflow run deploy.yml --repo $GitHubRepo
 gh run watch --repo $GitHubRepo
 ```
 
-Or push any change to `main`. The run:
+Or push a change to `main` that touches something other than documentation
+(pushes that only change `*.md`, `docs/` or `LICENSE` are ignored on purpose).
+The run:
 
 1. repeats the CI checks;
 2. deploys the infrastructure to staging, builds and pushes the image, deploys
