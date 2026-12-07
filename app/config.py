@@ -1,0 +1,32 @@
+"""Runtime configuration, read exclusively from environment variables."""
+
+from functools import lru_cache
+from typing import Literal
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    environment: str = "local"
+
+    db_host: str = "localhost"
+    db_port: int = 5432
+    db_name: str = "appdb"
+    db_user: str = "app"
+    # Only used when db_auth_mode == "password" (local development).
+    db_password: str = ""
+    # "password": classic credentials, for docker-compose only.
+    # "entra": passwordless, a managed identity token is used as the password.
+    db_auth_mode: Literal["password", "entra"] = "password"
+    db_sslmode: str = "prefer"
+
+    # Client ID of the user-assigned managed identity (set by the platform).
+    azure_client_id: str | None = None
+    applicationinsights_connection_string: str | None = None
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
