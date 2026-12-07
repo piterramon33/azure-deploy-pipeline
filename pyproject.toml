@@ -6,6 +6,8 @@ requires-python = ">=3.12"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Makes the "app" package importable when running the bare "pytest" command.
+pythonpath = ["."]
 addopts = "-ra"
 
 [tool.ruff]
