@@ -1,0 +1,370 @@
+# azure-deploy-pipeline
+
+A reference template that takes a containerized application to production on
+Azure the way a careful team would: infrastructure as code, two environments,
+passwordless authentication end to end, a gated CI/CD pipeline, a cost ceiling
+and a one-command teardown.
+
+The sample workload is deliberately small, a FastAPI service with a health
+endpoint and a CRUD over PostgreSQL, so the interesting part stays in focus:
+**everything around the app**.
+
+| | |
+| --- | --- |
+| **App** | FastAPI, SQLAlchemy 2, PostgreSQL, pytest |
+| **Runtime** | Azure Container Apps (consumption, scale to zero) |
+| **Infrastructure** | Bicep, modular, one parameter file per environment |
+| **Pipeline** | GitHub Actions, OIDC federation, manual approval for production |
+| **Secrets in this repository** | None. No passwords, keys, tenant or subscription IDs |
+
+## Contents
+
+- [Architecture](#architecture)
+- [Pipeline](#pipeline)
+- [Repository layout](#repository-layout)
+- [Run it locally](#run-it-locally)
+- [Deploy it to Azure](#deploy-it-to-azure)
+- [Security decisions](#security-decisions)
+- [Estimated monthly cost](#estimated-monthly-cost)
+- [Destroy everything](#destroy-everything)
+- [Known trade-offs](#known-trade-offs)
+
+## Architecture
+
+Each environment (staging, prod) is an identical, independent copy of this
+diagram in its own resource group.
+
+```mermaid
+flowchart LR
+    user([Client]) -->|HTTPS| app
+
+    subgraph rg["Resource group (one per environment)"]
+        subgraph cae["Container Apps environment"]
+            app["Container App<br/>FastAPI, 0..N replicas"]
+        end
+
+        id{{"User-assigned<br/>managed identity"}}
+        acr[("Container Registry<br/>Basic")]
+        kv["Key Vault<br/>RBAC"]
+        pg[("PostgreSQL Flexible Server<br/>Burstable B1ms, Entra auth only")]
+        appi["Application Insights"]
+        law[("Log Analytics<br/>workspace")]
+        budget["Budget + e-mail alerts"]
+    end
+
+    app -. runs as .-> id
+    id -->|AcrPull| acr
+    id -->|Key Vault Secrets User| kv
+    id -->|Entra token, no password| pg
+    app -->|traces, metrics, logs| appi
+    appi --> law
+    cae -->|console and system logs| law
+    budget -. watches cost of .-> rg
+```
+
+What each piece is for:
+
+| Resource | Role | Notable configuration |
+| --- | --- | --- |
+| Container App | Runs the API | `minReplicas: 0`, HTTP autoscaling, HTTPS only, startup/liveness/readiness probes |
+| Managed identity | The app's only credential | User-assigned; used for image pull, secrets and the database |
+| Container Registry | Stores images | Admin user disabled, anonymous pull disabled |
+| PostgreSQL Flexible Server | Data | Cheapest SKU (B1ms, 32 GB); password authentication disabled |
+| Key Vault | Secrets | RBAC authorization; holds the Application Insights connection string |
+| Log Analytics + App Insights | Observability | 30-day retention, 1 GB/day ingestion cap |
+| Budget | Cost guardrail | Alerts at 80 % actual and 100 % forecast |
+
+Every taggable resource carries `project`, `environment`, `managedBy` and
+`costCenter` tags, defined once in [`infra/main.bicep`](infra/main.bicep).
+
+## Pipeline
+
+```mermaid
+flowchart TD
+    pr([Pull request]) --> ci
+
+    subgraph ci["CI (ci.yml)"]
+        direction LR
+        lint["Lint<br/>ruff"]
+        test["Tests<br/>pytest"]
+        img["Docker build"]
+        bicep["Bicep lint + build"]
+        whatif["What-if<br/>staging and prod"]
+        bicep --> whatif
+    end
+
+    merge([Merge to main]) --> checks["Same CI checks"]
+    checks --> gate{"Azure secrets<br/>configured?"}
+    gate -- no --> skip([Deploy jobs skipped])
+    gate -- yes --> s1
+
+    subgraph staging["Deploy to staging"]
+        s1["OIDC login"] --> s2["Bicep: infrastructure"]
+        s2 --> s3["Build image, push to ACR"]
+        s3 --> s4["Bicep: Container App"]
+        s4 --> s5["Smoke test /health/ready"]
+    end
+
+    s5 --> approval{{"Manual approval<br/>(required reviewers)"}}
+    approval --> p1
+
+    subgraph production["Deploy to production"]
+        p1["OIDC login"] --> p2["Bicep: infrastructure"]
+        p2 --> p3["Promote the staging image<br/>(az acr import, no rebuild)"]
+        p3 --> p4["Bicep: Container App"]
+        p4 --> p5["Smoke test /health/ready"]
+    end
+```
+
+| Trigger | What runs |
+| --- | --- |
+| Pull request | Lint, tests, Docker build, `bicep lint` + `bicep build`, and a `what-if` against both environments posted to the job summary |
+| Push to `main` | The same checks, then build, push and deploy to staging |
+| After staging succeeds | Production waits for an approval, then receives the *same image* that passed staging |
+
+**Safe by default.** Until the repository secrets exist, a `gate` job reports
+"not configured" and both deploy jobs are *skipped*, not failed. The what-if
+step skips the same way, so lint, tests and `bicep build` work on a fresh fork.
+
+**Why Bicep runs twice per environment.** A registry has to exist before an
+image can be pushed to it, and the Container App needs that image. The template
+is therefore deployed once without the app (`containerImage` empty) and once
+with it. Deployments are incremental, so the first pass never touches an app
+that is already running. A useful side effect: role assignments have minutes to
+propagate before the app first needs them.
+
+## Repository layout
+
+```text
+app/                    FastAPI service (config, database, models, routes)
+tests/                  pytest suite; runs on in-memory SQLite, no services needed
+Dockerfile              Multi-stage build, non-root runtime image
+docker-compose.yml      API + PostgreSQL for local development
+infra/
+  main.bicep            Composition root for one environment
+  modules/              identity, monitoring, registry, keyvault, postgres,
+                        containerapp-environment, containerapp, budget
+  parameters/           staging.bicepparam, prod.bicepparam
+.github/workflows/      ci.yml (PR checks), deploy.yml (staging -> production)
+scripts/                bootstrap.ps1, destroy.ps1 (Windows PowerShell)
+docs/setup.md           OIDC and federated credential walkthrough
+```
+
+## Run it locally
+
+Requirements: Docker Desktop. All commands are for Windows PowerShell.
+
+```powershell
+Copy-Item .env.example .env
+docker compose up --build
+```
+
+```powershell
+Invoke-RestMethod http://localhost:8000/health
+
+Invoke-RestMethod http://localhost:8000/items -Method Post -ContentType "application/json" `
+    -Body '{"name": "Widget", "description": "First item", "price": 9.99}'
+
+Invoke-RestMethod http://localhost:8000/items
+```
+
+Interactive API documentation is served at <http://localhost:8000/docs>.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/health` | Liveness; does not touch the database |
+| `GET` | `/health/ready` | Readiness; runs `SELECT 1` |
+| `POST` | `/items` | Create an item |
+| `GET` | `/items?limit=&offset=` | List items |
+| `GET` | `/items/{id}` | Read one item |
+| `PATCH` | `/items/{id}` | Partial update |
+| `DELETE` | `/items/{id}` | Delete |
+
+### Tests and lint
+
+The tests replace the database dependency with in-memory SQLite, so they need
+neither Docker nor PostgreSQL.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+
+pytest
+ruff check .
+ruff format --check .
+```
+
+The password in `.env.example` belongs to the throwaway local PostgreSQL
+container only. Nothing in Azure uses it, or any other password.
+
+## Deploy it to Azure
+
+1. Fork or clone this repository.
+2. Follow [docs/setup.md](docs/setup.md), or run the script that automates it:
+
+   ```powershell
+   az login
+   .\scripts\bootstrap.ps1 -SubscriptionId <subscription-guid> -GitHubRepo <owner>/<repo> -ConfigureGitHub
+   ```
+
+3. Confirm that the `production` environment has **required reviewers**
+   (Settings > Environments). That rule is the manual approval.
+4. Push to `main`, or start the **Deploy** workflow manually.
+
+`bootstrap.ps1` creates the resource groups, the app registration, the
+federated credentials and the role assignments. It never deploys the app.
+
+Configuration the pipeline reads:
+
+| Name | Kind | Required | Purpose |
+| --- | --- | --- | --- |
+| `AZURE_CLIENT_ID` | Secret | Yes | App registration (client) ID |
+| `AZURE_TENANT_ID` | Secret | Yes | Microsoft Entra tenant ID |
+| `AZURE_SUBSCRIPTION_ID` | Secret | Yes | Target subscription |
+| `BUDGET_CONTACT_EMAIL` | Secret | No | Enables the budget and receives its alerts |
+| `STAGING_RESOURCE_GROUP` | Variable | No | Defaults to `rg-adp-staging` |
+| `PROD_RESOURCE_GROUP` | Variable | No | Defaults to `rg-adp-prod` |
+
+Per-environment sizing lives in
+[`infra/parameters/`](infra/parameters): replicas, CPU and memory, database
+SKU, log retention, purge protection and the budget amount.
+
+## Security decisions
+
+**No long-lived credentials anywhere.**
+
+- *GitHub to Azure*: OpenID Connect with federated credentials. There is no
+  client secret to leak or rotate; tokens live for minutes and are only issued
+  to this repository for the `staging` environment, the `production`
+  environment or a pull request.
+- *App to registry*: the managed identity holds `AcrPull`. The registry's admin
+  user is disabled.
+- *App to database*: PostgreSQL has password authentication **disabled**. The
+  app requests a Microsoft Entra token with its managed identity and presents
+  it as the password on each new connection
+  ([`app/database.py`](app/database.py)). The server has no admin password.
+- *App to Key Vault*: Container Apps resolves the secret reference with the
+  managed identity, which holds `Key Vault Secrets User` (read-only).
+
+**Least privilege.**
+
+- The pipeline identity has `Contributor` and `Role Based Access Control
+  Administrator` on the two resource groups, and nothing on the subscription.
+- Key Vault uses Azure RBAC rather than access policies. Secrets are written by
+  the ARM deployment, so not even the pipeline has data-plane write access.
+- Workflows declare `permissions: contents: read`; only the jobs that log in to
+  Azure add `id-token: write`.
+- The container runs as a non-root user from a multi-stage image with no build
+  tooling in the final layer.
+
+**Controlled promotion.**
+
+- Production is a GitHub environment protected by required reviewers.
+- Production does not rebuild: it imports the exact image that passed staging.
+- Deployments are serialized (`concurrency`) and never cancelled midway.
+- Pull requests from forks receive no secrets, so they cannot reach Azure.
+
+**Nothing sensitive in Git.**
+
+- No subscription, tenant or client IDs, and no e-mail addresses. Parameter
+  files read deployment-specific values from environment variables. The only
+  GUIDs in the repository are the public IDs of Azure built-in roles.
+- `.gitignore` excludes `.env` files, keys and compiled templates.
+
+**Guardrails.**
+
+- HTTPS-only ingress and TLS-only database connections (`sslmode=require`).
+- Key Vault soft delete everywhere, purge protection in production.
+- A daily ingestion cap on Log Analytics and a budget with alerts per
+  environment.
+
+## Estimated monthly cost
+
+Approximate pay-as-you-go prices in USD for East US 2 as of December 2026, with
+light traffic. Prices change and vary by region: confirm with the
+[Azure pricing calculator](https://azure.microsoft.com/pricing/calculator/).
+
+| Resource | Basis | Per environment |
+| --- | --- | --- |
+| PostgreSQL Flexible Server, Burstable B1ms | Compute, always on | ~$12.50 |
+| PostgreSQL storage | 32 GB | ~$3.70 |
+| Container Registry, Basic | Flat daily rate | ~$5.00 |
+| Container Apps, consumption | Scale to zero; the monthly free grant covers light use | ~$0 |
+| Log Analytics + Application Insights | First 5 GB per month are free | ~$0 |
+| Key Vault, standard | Per 10,000 operations | < $0.10 |
+| Managed identity, budget | Free | $0 |
+| **Total** | | **~$21** |
+
+Both environments together: **roughly $42 per month**. The budgets are set
+slightly above that, at $30 (staging) and $60 (prod).
+
+Ways to spend less:
+
+- **PostgreSQL does not scale to zero** and is about 75 % of the bill. Stop it
+  when idle; compute billing pauses, storage continues, and Azure restarts it
+  automatically after 7 days:
+
+  ```powershell
+  az postgres flexible-server stop --resource-group rg-adp-staging --name <server-name>
+  ```
+
+- New Azure accounts include 750 hours per month of B1ms and 32 GB of storage
+  free for 12 months, which covers one environment.
+- Run staging only, and create prod when you actually need it.
+- Destroy everything when you are done (next section).
+
+## Destroy everything
+
+```powershell
+az login
+.\scripts\destroy.ps1 -SubscriptionId <subscription-guid> -Environment all -RemoveIdentity
+```
+
+The script asks you to type `destroy`, then:
+
+1. deletes the resource groups, and with them every resource and budget;
+2. purges the soft-deleted Key Vaults so their names are released;
+3. with `-RemoveIdentity`, deletes the app registration and therefore its
+   federated credentials.
+
+Options: `-Environment staging` or `-Environment prod` removes one environment;
+`-Force` skips the confirmation.
+
+Afterwards:
+
+- Delete the `AZURE_*` secrets from the repository settings.
+- The **production** vault has purge protection, so it cannot be purged. It
+  stays soft-deleted, at no cost, for 7 days and then disappears. To redeploy
+  prod sooner, recover it first: `az keyvault recover --name <vault-name>`.
+- Verify that nothing is left:
+
+  ```powershell
+  az group list --query "[?tags.project=='azure-deploy-pipeline'].name" --output tsv
+  ```
+
+## Known trade-offs
+
+This is a template that favours low cost and readability. Before using it for a
+real system, consider:
+
+- **Public endpoints.** PostgreSQL and Key Vault are reachable over the
+  internet; access is protected by Entra authentication, and the database
+  firewall only admits traffic originating inside Azure. The stricter design is
+  a VNet-integrated Container Apps environment with private endpoints, which
+  adds cost and complexity.
+- **The app's identity is the database's Entra administrator.** It is the
+  simplest way to get passwordless access from Bicep alone. A production system
+  should create a least-privilege database role for the app.
+- **One pipeline identity.** The same app registration serves pull-request
+  what-ifs and deployments. A separate identity for pull requests would limit
+  what a malicious branch could do.
+- **Schema creation at startup.** The sample calls `create_all`. Real services
+  should run migrations (for example Alembic) as an explicit release step.
+- **No zone redundancy or high availability**, and 7-day local backups only.
+- **Cold starts.** With `minReplicas: 0` the first request after an idle period
+  waits a few seconds. Set `minReplicas = 1` in `prod.bicepparam` to avoid it.
+
+## License
+
+[MIT](LICENSE)
