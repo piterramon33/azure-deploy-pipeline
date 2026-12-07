@@ -1,0 +1,206 @@
+name: Deploy
+
+# main -> checks -> staging (automatic) -> production (manual approval).
+#
+# Nothing in this workflow touches Azure until the repository secrets described
+# in docs/setup.md exist: the "gate" job detects them and, when they are
+# missing, both deploy jobs are skipped (reported as skipped, not failed).
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; never cancel a deployment half way through.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: api
+  STAGING_RESOURCE_GROUP: ${{ vars.STAGING_RESOURCE_GROUP || 'rg-adp-staging' }}
+  PROD_RESOURCE_GROUP: ${{ vars.PROD_RESOURCE_GROUP || 'rg-adp-prod' }}
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
+    # The reused workflow declares a job that may request an OIDC token, so the
+    # caller has to allow it even though that job only runs on pull requests.
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+
+  gate:
+    name: Azure configured?
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      # The "secrets" context cannot be used in a job-level "if:", so this job
+      # turns "do the secrets exist?" into an output other jobs can test.
+      - id: check
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_TENANT_ID" ] && [ -n "$AZURE_SUBSCRIPTION_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Azure secrets are not configured; deployment skipped. See docs/setup.md."
+          fi
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: [checks, gate]
+    if: needs.gate.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: https://${{ steps.deploy.outputs.fqdn }}
+    permissions:
+      contents: read
+      id-token: write # required to request the OIDC token for azure/login
+    outputs:
+      registry: ${{ steps.infra.outputs.registry }}
+    env:
+      RESOURCE_GROUP: ${{ vars.STAGING_RESOURCE_GROUP || 'rg-adp-staging' }}
+      PARAMETERS: infra/parameters/staging.bicepparam
+      BUDGET_CONTACT_EMAIL: ${{ secrets.BUDGET_CONTACT_EMAIL }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Pass 1: everything except the Container App, so the registry exists.
+      - name: Provision infrastructure
+        id: infra
+        env:
+          CONTAINER_IMAGE: ""
+        run: |
+          registry=$(az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "infra-${GITHUB_SHA::7}" \
+            --parameters "$PARAMETERS" \
+            --query properties.outputs.registryName.value --output tsv)
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        id: image
+        env:
+          REGISTRY: ${{ steps.infra.outputs.registry }}
+        run: |
+          image="$REGISTRY.azurecr.io/$IMAGE_REPOSITORY:$GITHUB_SHA"
+          # Short-lived Entra token; the registry has no admin user.
+          az acr login --name "$REGISTRY"
+          docker build --tag "$image" .
+          docker push "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      # Pass 2: same template, now including the Container App.
+      - name: Deploy application
+        id: deploy
+        env:
+          CONTAINER_IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          fqdn=$(az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "app-${GITHUB_SHA::7}" \
+            --parameters "$PARAMETERS" \
+            --query properties.outputs.containerAppFqdn.value --output tsv)
+          echo "fqdn=$fqdn" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        env:
+          FQDN: ${{ steps.deploy.outputs.fqdn }}
+        run: |
+          # Generous retries: the app may be starting from zero replicas.
+          curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors \
+            "https://$FQDN/health/ready"
+
+  deploy-production:
+    name: Deploy to production
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    # The "production" environment must have required reviewers configured
+    # (Settings > Environments). That protection rule is the manual approval:
+    # the job waits here until a reviewer approves it.
+    environment:
+      name: production
+      url: https://${{ steps.deploy.outputs.fqdn }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      RESOURCE_GROUP: ${{ vars.PROD_RESOURCE_GROUP || 'rg-adp-prod' }}
+      PARAMETERS: infra/parameters/prod.bicepparam
+      BUDGET_CONTACT_EMAIL: ${{ secrets.BUDGET_CONTACT_EMAIL }}
+      STAGING_REGISTRY: ${{ needs.deploy-staging.outputs.registry }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Provision infrastructure
+        id: infra
+        env:
+          CONTAINER_IMAGE: ""
+        run: |
+          registry=$(az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "infra-${GITHUB_SHA::7}" \
+            --parameters "$PARAMETERS" \
+            --query properties.outputs.registryName.value --output tsv)
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+
+      # Build once, promote the same artifact: production receives the exact
+      # image that was tested in staging instead of a rebuild.
+      - name: Promote image from staging
+        id: image
+        env:
+          REGISTRY: ${{ steps.infra.outputs.registry }}
+        run: |
+          az acr import \
+            --name "$REGISTRY" \
+            --source "$STAGING_REGISTRY.azurecr.io/$IMAGE_REPOSITORY:$GITHUB_SHA" \
+            --image "$IMAGE_REPOSITORY:$GITHUB_SHA" \
+            --force
+          echo "image=$REGISTRY.azurecr.io/$IMAGE_REPOSITORY:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy application
+        id: deploy
+        env:
+          CONTAINER_IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          fqdn=$(az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "app-${GITHUB_SHA::7}" \
+            --parameters "$PARAMETERS" \
+            --query properties.outputs.containerAppFqdn.value --output tsv)
+          echo "fqdn=$fqdn" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        env:
+          FQDN: ${{ steps.deploy.outputs.fqdn }}
+        run: |
+          curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors \
+            "https://$FQDN/health/ready"
