@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local configuration and secrets (never commit these)
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
+
+# Bicep build output
+infra/**/*.json
+!infra/bicepconfig.json
+
+# Azure / tooling
+.azure/
+federated-credential-*.json
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
