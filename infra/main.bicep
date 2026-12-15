@@ -1,10 +1,12 @@
 // azure-deploy-pipeline - one environment (staging or prod) in one resource group.
 //
-// The template is deployed twice by the pipeline:
-//   1. with containerImage = ''  -> everything except the Container App
-//      (the registry must exist before an image can be pushed to it);
-//   2. with containerImage set   -> the same resources plus the Container App.
-// Deployments are incremental, so pass 1 never removes an app that already runs.
+// The template is deployed three times per release by the pipeline:
+//   1. containerImage = ''                    -> infrastructure only (the
+//      registry must exist before an image can be pushed to it);
+//   2. containerImage set, deployApp = false  -> adds the migration job, which
+//      the pipeline then runs to bring the database up to date;
+//   3. containerImage set, deployApp = true   -> adds the new API revision.
+// Deployments are incremental, so earlier passes never remove what runs today.
 
 targetScope = 'resourceGroup'
 
@@ -22,8 +24,11 @@ param projectName string = 'adp'
 
 param location string = resourceGroup().location
 
-@description('Image to run, e.g. myacr.azurecr.io/api:<sha>. Empty skips the Container App.')
+@description('Image to run, e.g. myacr.azurecr.io/api:<sha>. Empty skips the migration job and the Container App.')
 param containerImage string = ''
+
+@description('Deploy the Container App. false deploys only the migration job, so it can run first.')
+param deployApp bool = true
 
 @description('0 lets the app scale to zero when idle.')
 @minValue(0)
@@ -70,6 +75,7 @@ var baseName = '${projectName}-${environmentName}'
 // Deterministic per resource group: globally unique names without hardcoding.
 var suffix = take(uniqueString(resourceGroup().id), 8)
 
+// The API runs as this identity. In PostgreSQL it only reads and writes rows.
 module identity 'modules/identity.bicep' = {
   name: 'identity'
   params: {
@@ -78,6 +84,19 @@ module identity 'modules/identity.bicep' = {
     tags: tags
   }
 }
+
+// The migration job runs as this identity: the server's Entra administrator,
+// owner of the schema. Nothing that serves traffic ever uses it.
+module migratorIdentity 'modules/identity.bicep' = {
+  name: 'identity-migrator'
+  params: {
+    name: 'id-${baseName}-migrator'
+    location: location
+    tags: tags
+  }
+}
+
+var deployImage = !empty(containerImage)
 
 module monitoring 'modules/monitoring.bicep' = {
   name: 'monitoring'
@@ -96,7 +115,10 @@ module registry 'modules/registry.bicep' = {
     name: 'acr${projectName}${environmentName}${suffix}'
     location: location
     tags: tags
-    pullPrincipalId: identity.outputs.principalId
+    pullPrincipalIds: [
+      identity.outputs.principalId
+      migratorIdentity.outputs.principalId
+    ]
   }
 }
 
@@ -122,8 +144,8 @@ module postgres 'modules/postgres.bicep' = {
     storageSizeGb: postgresStorageGb
     version: postgresVersion
     databaseName: databaseName
-    adminPrincipalId: identity.outputs.principalId
-    adminPrincipalName: identity.outputs.name
+    adminPrincipalId: migratorIdentity.outputs.principalId
+    adminPrincipalName: migratorIdentity.outputs.name
   }
 }
 
@@ -137,7 +159,26 @@ module containerEnvironment 'modules/containerapp-environment.bicep' = {
   }
 }
 
-module containerApp 'modules/containerapp.bicep' = if (!empty(containerImage)) {
+module migrationJob 'modules/migration-job.bicep' = if (deployImage) {
+  name: 'migration-job'
+  params: {
+    name: 'caj-${baseName}-migrate'
+    location: location
+    tags: tags
+    environmentId: containerEnvironment.outputs.id
+    image: containerImage
+    registryLoginServer: registry.outputs.loginServer
+    migratorIdentityId: migratorIdentity.outputs.id
+    migratorClientId: migratorIdentity.outputs.clientId
+    migratorName: migratorIdentity.outputs.name
+    appRoleName: identity.outputs.name
+    appPrincipalId: identity.outputs.principalId
+    databaseHost: postgres.outputs.fqdn
+    databaseName: postgres.outputs.databaseName
+  }
+}
+
+module containerApp 'modules/containerapp.bicep' = if (deployImage && deployApp) {
   name: 'containerapp'
   params: {
     name: 'ca-${baseName}'
@@ -178,4 +219,5 @@ output registryLoginServer string = registry.outputs.loginServer
 output keyVaultName string = keyVault.outputs.name
 output postgresServerName string = postgres.outputs.name
 output containerAppName string = 'ca-${baseName}'
-output containerAppFqdn string = !empty(containerImage) ? containerApp!.outputs.fqdn : ''
+output migrationJobName string = 'caj-${baseName}-migrate'
+output containerAppFqdn string = deployImage && deployApp ? containerApp!.outputs.fqdn : ''
