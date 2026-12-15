@@ -12,7 +12,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 RUN python -m venv --without-pip /opt/venv
 
 COPY requirements.txt .
-RUN pip install --python /opt/venv/bin/python -r requirements.txt
+RUN pip --python /opt/venv/bin/python install -r requirements.txt
 
 # ---- Stage 2: minimal runtime image, no build tooling, non-root user ----
 FROM python:3.13-slim AS runtime
