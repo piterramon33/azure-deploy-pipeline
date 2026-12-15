@@ -86,7 +86,7 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      # Pass 1: everything except the Container App, so the registry exists.
+      # Pass 1: infrastructure only, so the registry exists before the push.
       - name: Provision infrastructure
         id: infra
         env:
@@ -111,7 +111,51 @@ jobs:
           docker push "$image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
 
-      # Pass 2: same template, now including the Container App.
+      # Pass 2: the migration job, from the image just published. The API is
+      # not touched yet, so the running version keeps serving traffic.
+      - name: Deploy migration job
+        id: job
+        env:
+          CONTAINER_IMAGE: ${{ steps.image.outputs.image }}
+          DEPLOY_APP: "false"
+        run: |
+          job=$(az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "migrate-${GITHUB_SHA::7}" \
+            --parameters "$PARAMETERS" \
+            --query properties.outputs.migrationJobName.value --output tsv)
+          echo "name=$job" >> "$GITHUB_OUTPUT"
+
+      # Creates the application's database role if needed, applies pending
+      # migrations and grants data access. A failure stops the release here,
+      # before the new API version is deployed.
+      - name: Run database migrations
+        env:
+          JOB: ${{ steps.job.outputs.name }}
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt
+          execution=$(az containerapp job start \
+            --name "$JOB" --resource-group "$RESOURCE_GROUP" \
+            --query name --output tsv)
+          echo "Started execution $execution"
+          for attempt in $(seq 1 60); do
+            status=$(az containerapp job execution show \
+              --name "$JOB" --resource-group "$RESOURCE_GROUP" \
+              --job-execution-name "$execution" \
+              --query properties.status --output tsv)
+            echo "Status: $status"
+            case "$status" in
+              Succeeded) exit 0 ;;
+              Failed|Stopped|Degraded)
+                echo "::error::Migration job execution $execution ended with status $status"
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Migration job execution $execution did not finish within 10 minutes"
+          exit 1
+
+      # Pass 3: the new API revision, against the migrated database.
       - name: Deploy application
         id: deploy
         env:
@@ -186,6 +230,51 @@ jobs:
             --force
           echo "image=$REGISTRY.azurecr.io/$IMAGE_REPOSITORY:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
+      # Pass 2: the migration job, from the image just published. The API is
+      # not touched yet, so the running version keeps serving traffic.
+      - name: Deploy migration job
+        id: job
+        env:
+          CONTAINER_IMAGE: ${{ steps.image.outputs.image }}
+          DEPLOY_APP: "false"
+        run: |
+          job=$(az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "migrate-${GITHUB_SHA::7}" \
+            --parameters "$PARAMETERS" \
+            --query properties.outputs.migrationJobName.value --output tsv)
+          echo "name=$job" >> "$GITHUB_OUTPUT"
+
+      # Creates the application's database role if needed, applies pending
+      # migrations and grants data access. A failure stops the release here,
+      # before the new API version is deployed.
+      - name: Run database migrations
+        env:
+          JOB: ${{ steps.job.outputs.name }}
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt
+          execution=$(az containerapp job start \
+            --name "$JOB" --resource-group "$RESOURCE_GROUP" \
+            --query name --output tsv)
+          echo "Started execution $execution"
+          for attempt in $(seq 1 60); do
+            status=$(az containerapp job execution show \
+              --name "$JOB" --resource-group "$RESOURCE_GROUP" \
+              --job-execution-name "$execution" \
+              --query properties.status --output tsv)
+            echo "Status: $status"
+            case "$status" in
+              Succeeded) exit 0 ;;
+              Failed|Stopped|Degraded)
+                echo "::error::Migration job execution $execution ended with status $status"
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Migration job execution $execution did not finish within 10 minutes"
+          exit 1
+
+      # Pass 3: the new API revision, against the migrated database.
       - name: Deploy application
         id: deploy
         env:

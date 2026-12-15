@@ -24,6 +24,12 @@ class Settings(BaseSettings):
 
     # Client ID of the user-assigned managed identity (set by the platform).
     azure_client_id: str | None = None
+
+    # Used only by the migration job (python -m app.migrate) in Azure: the
+    # PostgreSQL role of the application identity and its Entra object ID.
+    # When set, the job creates that role and grants it data access only.
+    app_db_role: str | None = None
+    app_db_role_object_id: str | None = None
     applicationinsights_connection_string: str | None = None
 
 

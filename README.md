@@ -41,9 +41,11 @@ flowchart LR
     subgraph rg["Resource group (one per environment)"]
         subgraph cae["Container Apps environment"]
             app["Container App<br/>FastAPI, 0..N replicas"]
+            job["Migration job<br/>runs before each release"]
         end
 
-        id{{"User-assigned<br/>managed identity"}}
+        id{{"App identity"}}
+        mid{{"Migrator identity"}}
         acr[("Container Registry<br/>Basic")]
         kv["Key Vault<br/>RBAC"]
         pg[("PostgreSQL Flexible Server<br/>Burstable B1ms, Entra auth only")]
@@ -55,7 +57,10 @@ flowchart LR
     app -. runs as .-> id
     id -->|AcrPull| acr
     id -->|Key Vault Secrets User| kv
-    id -->|Entra token, no password| pg
+    id -->|"Entra token: read/write rows only"| pg
+    job -. runs as .-> mid
+    mid -->|AcrPull| acr
+    mid -->|"Entra admin: owns the schema"| pg
     app -->|traces, metrics, logs| appi
     appi --> law
     cae -->|console and system logs| law
@@ -67,7 +72,9 @@ What each piece is for:
 | Resource | Role | Notable configuration |
 | --- | --- | --- |
 | Container App | Runs the API | `minReplicas: 0`, HTTP autoscaling, HTTPS only, startup/liveness/readiness probes |
-| Managed identity | The app's only credential | User-assigned; used for image pull, secrets and the database |
+| Migration job | Prepares the database | Container Apps job started by the pipeline before each release; runs `python -m app.migrate` from the API image |
+| App identity | The API's only credential | User-assigned; image pull, secrets, and a PostgreSQL role limited to reading and writing rows |
+| Migrator identity | The migration job's credential | User-assigned; image pull and Entra administrator of PostgreSQL. Nothing that serves traffic uses it |
 | Container Registry | Stores images | Admin user disabled, anonymous pull disabled |
 | PostgreSQL Flexible Server | Data | Cheapest SKU (B1ms, 32 GB); password authentication disabled |
 | Key Vault | Secrets | RBAC authorization; holds the Application Insights connection string |
@@ -86,7 +93,7 @@ flowchart TD
     subgraph ci["CI (ci.yml)"]
         direction LR
         lint["Lint<br/>ruff"]
-        test["Tests<br/>pytest"]
+        test["Tests<br/>SQLite + PostgreSQL"]
         img["Docker build<br/>+ Trivy scan"]
         bicep["Bicep lint + build"]
         whatif["What-if<br/>staging and prod"]
@@ -101,7 +108,9 @@ flowchart TD
     subgraph staging["Deploy to staging"]
         s1["OIDC login"] --> s2["Bicep: infrastructure"]
         s2 --> s3["Build image, push to ACR"]
-        s3 --> s4["Bicep: Container App"]
+        s3 --> s3a["Bicep: migration job"]
+        s3a --> s3b["Run migrations<br/>(job must succeed)"]
+        s3b --> s4["Bicep: Container App"]
         s4 --> s5["Smoke test /health/ready"]
     end
 
@@ -111,7 +120,9 @@ flowchart TD
     subgraph production["Deploy to production"]
         p1["OIDC login"] --> p2["Bicep: infrastructure"]
         p2 --> p3["Promote the staging image<br/>(az acr import, no rebuild)"]
-        p3 --> p4["Bicep: Container App"]
+        p3 --> p3a["Bicep: migration job"]
+        p3a --> p3b["Run migrations<br/>(job must succeed)"]
+        p3b --> p4["Bicep: Container App"]
         p4 --> p5["Smoke test /health/ready"]
     end
 ```
@@ -126,24 +137,34 @@ flowchart TD
 "not configured" and both deploy jobs are *skipped*, not failed. The what-if
 step skips the same way, so lint, tests and `bicep build` work on a fresh fork.
 
-**Why Bicep runs twice per environment.** A registry has to exist before an
-image can be pushed to it, and the Container App needs that image. The template
-is therefore deployed once without the app (`containerImage` empty) and once
-with it. Deployments are incremental, so the first pass never touches an app
-that is already running. A useful side effect: role assignments have minutes to
-propagate before the app first needs them.
+**Why Bicep runs three times per environment.** A registry has to exist before
+an image can be pushed to it, and the database has to be migrated before the new
+API version starts. So each release deploys the same template in three passes:
+
+1. infrastructure only (`containerImage` empty);
+2. the migration job (`deployApp = false`), which the pipeline then starts and
+   waits for. If it fails, the release stops and the running API is untouched;
+3. the new API revision (`deployApp = true`).
+
+Deployments are incremental, so earlier passes never touch what is already
+running. A useful side effect: role assignments have minutes to propagate before
+anything needs them.
 
 ## Repository layout
 
 ```text
 app/                    FastAPI service (config, database, models, routes)
-tests/                  pytest suite; runs on in-memory SQLite, no services needed
+  migrate.py            Migration entry point: role, Alembic upgrade, grants
+  migrations/           Alembic environment and versioned migrations
+alembic.ini             Alembic CLI settings, for writing new migrations
+tests/                  pytest suite; SQLite by default, PostgreSQL in CI
 Dockerfile              Multi-stage build, non-root runtime image
-docker-compose.yml      API + PostgreSQL for local development
+docker-compose.yml      PostgreSQL, a one-shot migration step and the API
 infra/
   main.bicep            Composition root for one environment
   modules/              identity, monitoring, registry, keyvault, postgres,
-                        containerapp-environment, containerapp, budget
+                        containerapp-environment, containerapp,
+                        migration-job, budget
   parameters/           staging.bicepparam, prod.bicepparam
 requirements*.in        Direct dependencies; requirements*.txt are the generated lockfiles
 .github/workflows/      ci.yml (PR checks), deploy.yml (staging -> production),
@@ -161,6 +182,9 @@ Requirements: Docker Desktop. All commands are for Windows PowerShell.
 Copy-Item .env.example .env
 docker compose up --build
 ```
+
+Compose starts PostgreSQL, then a one-shot `migrate` service that applies the
+Alembic migrations, and only when it succeeds the API.
 
 ```powershell
 Invoke-RestMethod http://localhost:8000/health
@@ -185,8 +209,8 @@ Interactive API documentation is served at <http://localhost:8000/docs>.
 
 ### Tests and lint
 
-The tests replace the database dependency with in-memory SQLite, so they need
-neither Docker nor PostgreSQL.
+By default the tests use in-memory SQLite, so they need neither Docker nor
+PostgreSQL. The schema is always built by the real Alembic migrations.
 
 ```powershell
 python -m venv .venv
@@ -198,8 +222,37 @@ ruff check .
 ruff format --check .
 ```
 
+CI runs the suite a second time against PostgreSQL 16, the same major version
+as Azure. To do the same locally, point `TEST_DATABASE_URL` at an empty database
+you can throw away:
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql+psycopg://<user>:<password>@localhost:5432/<database>"
+pytest
+```
+
+Against PostgreSQL the suite also checks that the models match the migrations,
+that migrations downgrade and upgrade cleanly, and it sends every API request
+as a role holding only the grants the application gets in Azure. Tests confirm
+that role cannot create, alter or drop tables.
+
 The password in `.env.example` belongs to the throwaway local PostgreSQL
 container only. Nothing in Azure uses it, or any other password.
+
+### Changing the database schema
+
+Change the models in `app/models.py`, then generate a migration against a
+database that is at the latest revision (the compose stack works), review it,
+and commit it:
+
+```powershell
+docker compose up -d db migrate
+$env:DB_PASSWORD = "<POSTGRES_PASSWORD from .env>"
+alembic revision --autogenerate -m "describe the change"
+```
+
+The next release applies it automatically through the migration job.
+CI fails if a model changes without a migration.
 
 ### Updating dependencies
 
@@ -263,6 +316,12 @@ SKU, log retention, purge protection and the budget amount.
   app requests a Microsoft Entra token with its managed identity and presents
   it as the password on each new connection
   ([`app/database.py`](app/database.py)). The server has no admin password.
+- *Two database identities*: the Entra administrator of PostgreSQL is a
+  separate *migrator* identity, used only by the migration job. It owns the
+  schema, creates the application's role and grants it `SELECT`, `INSERT`,
+  `UPDATE` and `DELETE` ([`app/migrate.py`](app/migrate.py)). The API's
+  identity cannot create, alter or drop tables, or read the migration history,
+  so a compromised API cannot change the schema.
 - *App to Key Vault*: Container Apps resolves the secret reference with the
   managed identity, which holds `Key Vault Secrets User` (read-only).
 
@@ -383,14 +442,12 @@ real system, consider:
   firewall only admits traffic originating inside Azure. The stricter design is
   a VNet-integrated Container Apps environment with private endpoints, which
   adds cost and complexity.
-- **The app's identity is the database's Entra administrator.** It is the
-  simplest way to get passwordless access from Bicep alone. A production system
-  should create a least-privilege database role for the app.
 - **One pipeline identity.** The same app registration serves pull-request
   what-ifs and deployments. A separate identity for pull requests would limit
   what a malicious branch could do.
-- **Schema creation at startup.** The sample calls `create_all`. Real services
-  should run migrations (for example Alembic) as an explicit release step.
+- **Migrations must stay backward compatible.** The migration job runs while
+  the previous API version is still serving. Changes such as dropping or
+  renaming a column need two releases (expand, then contract).
 - **No zone redundancy or high availability**, and 7-day local backups only.
 - **Cold starts.** With `minReplicas: 0` the first request after an idle period
   waits a few seconds. Set `minReplicas = 1` in `prod.bicepparam` to avoid it.
