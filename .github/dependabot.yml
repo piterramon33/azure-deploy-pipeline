@@ -22,8 +22,16 @@ updates:
       actions:
         patterns: ["*"]
 
-  # Base images in the Dockerfile.
+  # Base images in the Dockerfile. The "3.13-slim" tag already follows Python
+  # 3.13 patch releases on every build. Moving to a new Python version must be
+  # a deliberate change that also updates CI (PYTHON_VERSION) and the lockfiles,
+  # so Dependabot does not propose minor or major Python bumps.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
