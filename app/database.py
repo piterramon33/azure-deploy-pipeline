@@ -24,14 +24,14 @@ class Base(DeclarativeBase):
     pass
 
 
-def build_url(settings: Settings) -> URL:
+def build_url(settings: Settings, database: str | None = None) -> URL:
     return URL.create(
         "postgresql+psycopg",
         username=settings.db_user,
         password=settings.db_password or None,
         host=settings.db_host,
         port=settings.db_port,
-        database=settings.db_name,
+        database=database or settings.db_name,
         query={"sslmode": settings.db_sslmode},
     )
 
@@ -48,20 +48,23 @@ def _attach_entra_token_provider(engine: Engine, settings: Settings) -> None:
         cparams["password"] = credential.get_token(POSTGRES_TOKEN_SCOPE).token
 
 
+def make_engine(settings: Settings, database: str | None = None, **kwargs) -> Engine:
+    """Create an engine for ``database`` (default: the application database)."""
+    engine = create_engine(build_url(settings, database), pool_pre_ping=True, **kwargs)
+    if settings.db_auth_mode == "entra":
+        _attach_entra_token_provider(engine, settings)
+    return engine
+
+
 @lru_cache
 def get_engine() -> Engine:
-    settings = get_settings()
-    engine = create_engine(
-        build_url(settings),
-        pool_pre_ping=True,
+    return make_engine(
+        get_settings(),
         pool_size=5,
         max_overflow=5,
         # Entra tokens live for about an hour; recycle connections well before.
         pool_recycle=1800,
     )
-    if settings.db_auth_mode == "entra":
-        _attach_entra_token_provider(engine, settings)
-    return engine
 
 
 @lru_cache

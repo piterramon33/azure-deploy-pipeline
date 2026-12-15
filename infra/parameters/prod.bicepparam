@@ -8,6 +8,8 @@ using '../main.bicep'
 param environmentName = 'prod'
 
 param containerImage = readEnvironmentVariable('CONTAINER_IMAGE', '')
+// The pipeline sets DEPLOY_APP=false to deploy and run the migration job first.
+param deployApp = bool(readEnvironmentVariable('DEPLOY_APP', 'true'))
 
 param minReplicas = 0
 param maxReplicas = 3

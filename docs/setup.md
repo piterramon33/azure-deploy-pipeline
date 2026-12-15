@@ -237,8 +237,9 @@ Or push a change to `main` that touches something other than documentation
 The run:
 
 1. repeats the CI checks;
-2. deploys the infrastructure to staging, builds and pushes the image, deploys
-   the app and calls `/health/ready`;
+2. deploys the infrastructure to staging, builds and pushes the image, runs
+   the database migration job (which also creates the application's database
+   role), deploys the app and calls `/health/ready`;
 3. pauses at **Deploy to production** until a reviewer approves it.
 
 The first run takes around 10 to 15 minutes per environment, mostly PostgreSQL.
@@ -254,4 +255,5 @@ The first run takes around 10 to 15 minutes per environment, mostly PostgreSQL.
 | `LocationIsOfferRestricted` for PostgreSQL | The region is not available to your subscription type. Recreate the resource groups in another region. |
 | Budget deployment fails | Some offer types (certain credit-based or sponsored subscriptions) do not support budgets. Remove the `BUDGET_CONTACT_EMAIL` secret to skip it. |
 | Container App cannot pull the image or read the Key Vault secret on the very first run | Role assignments can take a few minutes to propagate. Re-run the failed job. |
+| **Run database migrations** fails | Open the job `caj-adp-<env>-migrate` in the Azure portal, go to **Execution history** and read the console logs of the failed execution (they are also in the environment's Log Analytics workspace). A failed migration is rolled back and the running API is not changed. |
 | Vault name already in use after `destroy.ps1` | The vault is soft-deleted. Purge it (`az keyvault purge --name <name>`), or for a purge-protected vault recover it with `az keyvault recover --name <name>`. |
