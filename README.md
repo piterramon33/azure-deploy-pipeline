@@ -87,7 +87,7 @@ flowchart TD
         direction LR
         lint["Lint<br/>ruff"]
         test["Tests<br/>pytest"]
-        img["Docker build"]
+        img["Docker build<br/>+ Trivy scan"]
         bicep["Bicep lint + build"]
         whatif["What-if<br/>staging and prod"]
         bicep --> whatif
@@ -118,7 +118,7 @@ flowchart TD
 
 | Trigger | What runs |
 | --- | --- |
-| Pull request | Lint, tests, Docker build, `bicep lint` + `bicep build`, and a `what-if` against both environments posted to the job summary |
+| Pull request | Lint, tests, Docker build with a Trivy vulnerability scan, `bicep lint` + `bicep build`, and a `what-if` against both environments posted to the job summary. CodeQL analyzes the Python code and the workflows in a separate workflow |
 | Push to `main` | The same checks, then build, push and deploy to staging |
 | After staging succeeds | Production waits for an approval, then receives the *same image* that passed staging |
 
@@ -145,7 +145,10 @@ infra/
   modules/              identity, monitoring, registry, keyvault, postgres,
                         containerapp-environment, containerapp, budget
   parameters/           staging.bicepparam, prod.bicepparam
-.github/workflows/      ci.yml (PR checks), deploy.yml (staging -> production)
+requirements*.in        Direct dependencies; requirements*.txt are the generated lockfiles
+.github/workflows/      ci.yml (PR checks), deploy.yml (staging -> production),
+                        codeql.yml (static analysis)
+.github/dependabot.yml  Automated dependency updates
 scripts/                bootstrap.ps1, destroy.ps1 (Windows PowerShell)
 docs/setup.md           OIDC and federated credential walkthrough
 ```
@@ -197,6 +200,22 @@ ruff format --check .
 
 The password in `.env.example` belongs to the throwaway local PostgreSQL
 container only. Nothing in Azure uses it, or any other password.
+
+### Updating dependencies
+
+`requirements.in` and `requirements-dev.in` list the direct dependencies as
+version ranges. `requirements.txt` and `requirements-dev.txt` are generated
+from them and pin every package, including transitive ones, so the image and
+CI install exactly the same versions every time. Do not edit the `.txt` files
+by hand; Dependabot opens pull requests to keep them current.
+
+To regenerate them after changing a `.in` file:
+
+```powershell
+pip install uv
+uv pip compile --universal --python-version 3.13 requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.13 requirements-dev.in -c requirements.txt -o requirements-dev.txt
+```
 
 ## Deploy it to Azure
 
@@ -264,6 +283,17 @@ SKU, log retention, purge protection and the budget amount.
 - Production does not rebuild: it imports the exact image that passed staging.
 - Deployments are serialized (`concurrency`) and never cancelled midway.
 - Pull requests from forks receive no secrets, so they cannot reach Azure.
+
+**Supply chain.**
+
+- Python dependencies are fully pinned in generated lockfiles, so a build
+  never picks up an unreviewed release.
+- Every GitHub Action is pinned to a commit SHA rather than a mutable tag.
+- Dependabot proposes updates for Python packages, actions and base images.
+- CI scans the built image with Trivy and fails on fixable HIGH or CRITICAL
+  vulnerabilities; CodeQL analyzes the Python code and the workflows.
+- Secret scanning with push protection is enabled on the repository, and
+  `main` only accepts changes through pull requests that pass CI.
 
 **Nothing sensitive in Git.**
 
