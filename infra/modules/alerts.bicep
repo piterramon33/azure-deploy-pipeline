@@ -17,7 +17,7 @@ param contactEmail string = ''
 @minValue(0)
 param serverErrorThreshold int = 5
 
-@description('Container restarts in 15 minutes above which the alert fires.')
+@description('Restarts of a single live replica (cumulative since it started) above which the alert fires.')
 @minValue(0)
 param restartThreshold int = 2
 
@@ -83,15 +83,16 @@ resource serverErrors 'Microsoft.Insights/metricAlerts@2018-03-01' = {
   }
 }
 
-// RestartCount is cumulative per replica, so "Maximum" over the window is the
-// highest restart count of any live replica: a crash-looping container
-// crosses the threshold within minutes.
+// RestartCount is cumulative per replica (since that replica was created), so
+// "Maximum" is the highest restart count of any live replica. A crash loop
+// crosses the threshold within minutes; the alert clears when that replica is
+// replaced, for example by the next revision or by scaling in.
 resource restarts 'Microsoft.Insights/metricAlerts@2018-03-01' = {
   name: 'alert-${namePrefix}-restarts'
   location: 'global'
   tags: tags
   properties: {
-    description: 'A replica of the API restarted more than ${restartThreshold} times (crash loop or failing liveness probe).'
+    description: 'A live replica of the API has restarted more than ${restartThreshold} times since it started (crash loop or failing liveness probe).'
     severity: 2
     enabled: true
     scopes: [

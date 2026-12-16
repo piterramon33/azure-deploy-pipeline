@@ -321,7 +321,7 @@ nothing to collect ([`infra/modules/alerts.bicep`](infra/modules/alerts.bicep)):
 | Alert | Fires when | Severity |
 | --- | --- | --- |
 | `alert-adp-<env>-5xx` | More HTTP 5xx responses in 5 minutes than `serverErrorThreshold` (10 in staging, 5 in prod) | 1 |
-| `alert-adp-<env>-restarts` | A replica has restarted more than twice within 15 minutes: a crash loop or a failing liveness probe | 2 |
+| `alert-adp-<env>-restarts` | A live replica has restarted more than twice since it started: a crash loop or a failing liveness probe. The metric is cumulative per replica, so the alert stays active until that replica is replaced (next revision or scale-in) | 2 |
 
 They e-mail `ALERT_CONTACT_EMAIL`, or the budget address when that is not set.
 Without either, the alerts still fire and show under **Monitor > Alerts**. An
@@ -355,6 +355,10 @@ database stays at the newer schema. That is safe only because migrations are
 backward compatible (expand first, contract in a later release). A rollback to
 production needs the same approval as a deployment.
 
+Rollback shares the Deploy workflow's concurrency group, so the two never run
+at the same time. A Deploy run that is waiting for the production approval
+holds that group: reject or cancel it first, or the rollback waits behind it.
+
 ## Security decisions
 
 **No long-lived credentials anywhere.**
@@ -385,7 +389,8 @@ production needs the same approval as a deployment.
 - Pull requests use a second, read-only identity: a custom role with `*/read`
   plus `deployments/whatIf` and `deployments/validate`, and what-if runs with
   `--validation-level ProviderNoRbac`. Code under review can preview changes
-  but cannot deploy or modify anything.
+  but cannot deploy or modify anything (see *Known trade-offs* for what it can
+  read).
 - The deploying identity trusts only jobs in the `staging` and `production`
   GitHub environments, and both environments accept the `main` branch only.
   A pull request that edits a workflow to claim an environment is refused.
@@ -504,9 +509,11 @@ real system, consider:
   firewall only admits traffic originating inside Azure. The stricter design is
   a VNet-integrated Container Apps environment with private endpoints, which
   adds cost and complexity.
-- **Read access for pull requests.** The what-if identity can read the
-  configuration of every resource in both groups (not secrets). Anyone who can
-  open a branch in this repository can use it. Forks cannot.
+- **Read access for pull requests.** The what-if identity has `*/read` on both
+  groups: resource configuration, deployment parameters (which include the
+  alert and budget e-mail addresses), Log Analytics queries and registry pulls.
+  It cannot read Key Vault secrets or change anything. Anyone who can push a
+  branch to this repository can use it; forks cannot.
 - **Migrations must stay backward compatible.** The migration job runs while
   the previous API version is still serving. Changes such as dropping or
   renaming a column need two releases (expand, then contract).
