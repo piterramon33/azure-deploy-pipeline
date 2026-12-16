@@ -32,6 +32,9 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: ruff format --check .
+      # ShellCheck ships with the GitHub-hosted Ubuntu image.
+      - name: ShellCheck
+        run: shellcheck .github/scripts/*.sh
 
   test:
     # Keep this name: branch protection requires a check called "Tests".

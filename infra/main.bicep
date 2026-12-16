@@ -132,7 +132,9 @@ module registry 'modules/registry.bicep' = {
 module keyVault 'modules/keyvault.bicep' = {
   name: 'keyvault'
   params: {
-    name: 'kv-${baseName}-${suffix}'
+    // Key Vault names allow 24 characters: 3 + 12 + 1 + 8. The cap only
+    // shortens long project names; the defaults are unchanged.
+    name: 'kv-${take(baseName, 12)}-${suffix}'
     location: location
     tags: tags
     readerPrincipalId: identity.outputs.principalId
