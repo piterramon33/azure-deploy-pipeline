@@ -25,3 +25,6 @@ param keyVaultPurgeProtection = true
 param monthlyBudget = 60
 param budgetStartDate = '2026-12-01'
 param budgetContactEmail = readEnvironmentVariable('BUDGET_CONTACT_EMAIL', '')
+
+param alertContactEmail = readEnvironmentVariable('ALERT_CONTACT_EMAIL', '')
+param serverErrorThreshold = 5
