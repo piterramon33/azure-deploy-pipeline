@@ -92,14 +92,19 @@ az group create --name "rg-$ProjectName-prod"    --location $Location --tags pro
 If you choose other names, store them later as the repository **variables**
 `STAGING_RESOURCE_GROUP` and `PROD_RESOURCE_GROUP`.
 
-## 5. Create the app registration
+## 5. Create the app registrations
 
-The app registration is the identity of the pipeline; the service principal is
-its presence in your tenant, the thing that roles are assigned to.
+An app registration is an identity of the pipeline; its service principal is
+its presence in your tenant, the thing that roles are assigned to. There are
+two: one that deploys, and a read-only one for pull requests, which run code
+nobody has reviewed yet.
 
 ```powershell
 $ClientId    = az ad app create --display-name $AppName --query appId --output tsv
 $PrincipalId = az ad sp create --id $ClientId --query id --output tsv
+
+$PrClientId    = az ad app create --display-name "$AppName-pr" --query appId --output tsv
+$PrPrincipalId = az ad sp create --id $PrClientId --query id --output tsv
 ```
 
 Do **not** create a client secret. None is needed.
@@ -107,28 +112,27 @@ Do **not** create a client secret. None is needed.
 ## 6. Add the federated credentials
 
 A federated credential tells Entra ID: "trust tokens issued by GitHub whose
-`subject` is exactly this". The workflows produce three different subjects, so
-three credentials are needed:
+`subject` is exactly this". The workflows produce three different subjects:
 
-| Credential | Subject | Used by |
-| --- | --- | --- |
-| `github-env-staging` | `repo:<owner>/<repo>:environment:staging` | Deploy to staging |
-| `github-env-production` | `repo:<owner>/<repo>:environment:production` | Deploy to production |
-| `github-pull-request` | `repo:<owner>/<repo>:pull_request` | What-if on pull requests |
+| Credential | App registration | Subject | Used by |
+| --- | --- | --- | --- |
+| `github-env-staging` | deploying | `repo:<owner>/<repo>:environment:staging` | Deploy and Rollback, staging |
+| `github-env-production` | deploying | `repo:<owner>/<repo>:environment:production` | Deploy and Rollback, production |
+| `github-pull-request` | read-only (`-pr`) | `repo:<owner>/<repo>:pull_request` | What-if on pull requests |
 
 A job that declares `environment: staging` always gets the `environment:staging`
-subject, regardless of the branch. That is why there is no `ref:refs/heads/main`
-credential: pushing to `main` alone is not enough to obtain a token, the job
-must also pass the environment's protection rules.
+subject, regardless of the branch. That is why both environments are limited to
+the `main` branch in step 8: otherwise a pull request could edit a workflow to
+declare the environment and obtain a token for the deploying identity.
 
 The JSON is written to a temporary file because inline JSON quoting is fragile
 in Windows PowerShell.
 
 ```powershell
 $credentials = @(
-    @{ name = "github-env-staging";    subject = "repo:${GitHubRepo}:environment:staging" },
-    @{ name = "github-env-production"; subject = "repo:${GitHubRepo}:environment:production" },
-    @{ name = "github-pull-request";   subject = "repo:${GitHubRepo}:pull_request" }
+    @{ app = $ClientId;   name = "github-env-staging";    subject = "repo:${GitHubRepo}:environment:staging" },
+    @{ app = $ClientId;   name = "github-env-production"; subject = "repo:${GitHubRepo}:environment:production" },
+    @{ app = $PrClientId; name = "github-pull-request";   subject = "repo:${GitHubRepo}:pull_request" }
 )
 
 foreach ($credential in $credentials) {
@@ -141,7 +145,7 @@ foreach ($credential in $credentials) {
         audiences = @("api://AzureADTokenExchange")
     } | ConvertTo-Json | Set-Content -Path $file -Encoding ascii
 
-    az ad app federated-credential create --id $ClientId --parameters "@$file"
+    az ad app federated-credential create --id $credential.app --parameters "@$file"
     Remove-Item $file
 }
 ```
@@ -150,7 +154,12 @@ Verify:
 
 ```powershell
 az ad app federated-credential list --id $ClientId --query "[].{name:name, subject:subject}" --output table
+az ad app federated-credential list --id $PrClientId --query "[].{name:name, subject:subject}" --output table
 ```
+
+If an earlier setup added `github-pull-request` to the deploying app
+registration, delete it there:
+`az ad app federated-credential delete --id $ClientId --federated-credential-id github-pull-request`.
 
 ## 7. Grant access to the resource groups
 
@@ -162,14 +171,42 @@ Two roles, both scoped to the two resource groups only:
   application's managed identity.
 
 ```powershell
-foreach ($environment in "staging", "prod") {
-    $scope = "/subscriptions/$SubscriptionId/resourceGroups/rg-$ProjectName-$environment"
+$Scopes = "staging", "prod" | ForEach-Object { "/subscriptions/$SubscriptionId/resourceGroups/rg-$ProjectName-$_" }
 
+foreach ($scope in $Scopes) {
     foreach ($role in "Contributor", "Role Based Access Control Administrator") {
         az role assignment create --assignee-object-id $PrincipalId --assignee-principal-type ServicePrincipal --role $role --scope $scope
     }
 }
 ```
+
+The read-only identity gets a custom role: everything `Reader` has, plus the
+two actions what-if needs. It cannot change anything, and reading resource
+configuration does not reveal Key Vault or Container App secrets.
+
+```powershell
+$RoleName = "What-If Reader ($ProjectName)"
+$file = Join-Path $env:TEMP "what-if-reader-role.json"
+
+@{
+    Name             = $RoleName
+    IsCustom         = $true
+    Description      = "Reads resources and previews Bicep deployments (what-if) without write access."
+    Actions          = @("*/read", "Microsoft.Resources/deployments/whatIf/action", "Microsoft.Resources/deployments/validate/action")
+    NotActions       = @()
+    AssignableScopes = @($Scopes)
+} | ConvertTo-Json | Set-Content -Path $file -Encoding ascii
+
+az role definition create --role-definition "@$file"
+Remove-Item $file
+
+foreach ($scope in $Scopes) {
+    az role assignment create --assignee-object-id $PrPrincipalId --assignee-principal-type ServicePrincipal --role $RoleName --scope $scope
+}
+```
+
+A new custom role can take a minute to become assignable; if the assignment
+says the role does not exist, wait and run the loop again.
 
 ## 8. Configure the GitHub repository
 
@@ -181,6 +218,7 @@ masked in logs.
 
 ```powershell
 gh secret set AZURE_CLIENT_ID       --repo $GitHubRepo --body $ClientId
+gh secret set AZURE_PR_CLIENT_ID    --repo $GitHubRepo --body $PrClientId
 gh secret set AZURE_TENANT_ID       --repo $GitHubRepo --body $TenantId
 gh secret set AZURE_SUBSCRIPTION_ID --repo $GitHubRepo --body $SubscriptionId
 ```
@@ -194,23 +232,37 @@ not change it afterwards:
 gh secret set BUDGET_CONTACT_EMAIL --repo $GitHubRepo --body "<you@example.com>"
 ```
 
+Optional, sends the health alerts (HTTP 5xx, restarts) to a different address.
+Without it they go to `BUDGET_CONTACT_EMAIL`:
+
+```powershell
+gh secret set ALERT_CONTACT_EMAIL --repo $GitHubRepo --body "<oncall@example.com>"
+```
+
 Without the GitHub CLI, add them under **Settings > Secrets and variables >
 Actions > New repository secret**. Print the values to copy with:
 
 ```powershell
-$ClientId, $TenantId, $SubscriptionId
+$ClientId, $PrClientId, $TenantId, $SubscriptionId
 ```
 
 Until `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` all
-exist, the deploy jobs and the what-if step are skipped on purpose.
+exist, the deploy jobs are skipped on purpose; the what-if step also needs
+`AZURE_PR_CLIENT_ID`.
 
 ### Environments and the manual approval
 
-Create both environments:
+Create both environments and limit each one to the `main` branch. That limit
+is what keeps the deploying identity out of reach of pull requests (step 6):
 
 ```powershell
-gh api --method PUT "repos/$GitHubRepo/environments/staging"
-gh api --method PUT "repos/$GitHubRepo/environments/production"
+foreach ($environment in "staging", "production") {
+    gh api --method PUT "repos/$GitHubRepo/environments/$environment" `
+        -F "deployment_branch_policy[protected_branches]=false" `
+        -F "deployment_branch_policy[custom_branch_policies]=true"
+    gh api --method POST "repos/$GitHubRepo/environments/$environment/deployment-branch-policies" `
+        -f name=main -f type=branch
+}
 ```
 
 Then make production wait for a person. This protection rule **is** the manual
@@ -218,9 +270,10 @@ approval; without it production deploys right after staging.
 
 1. Open **Settings > Environments > production**.
 2. Enable **Required reviewers** and add yourself (and/or your team).
-3. Optionally enable **Prevent self-review** and limit **Deployment branches**
-   to `main`.
+3. Optionally enable **Prevent self-review**.
 4. Save the protection rules.
+
+Check both under **Deployment branches and tags**: each must list `main` only.
 
 Environment names are part of the federated credential subjects. If you rename
 an environment, update the credential from step 6 too.
@@ -255,5 +308,7 @@ The first run takes around 10 to 15 minutes per environment, mostly PostgreSQL.
 | `LocationIsOfferRestricted` for PostgreSQL | The region is not available to your subscription type. Recreate the resource groups in another region. |
 | Budget deployment fails | Some offer types (certain credit-based or sponsored subscriptions) do not support budgets. Remove the `BUDGET_CONTACT_EMAIL` secret to skip it. |
 | Container App cannot pull the image or read the Key Vault secret on the very first run | Role assignments can take a few minutes to propagate. Re-run the failed job. |
+| What-if on a pull request fails with `AuthorizationFailed` | The read-only identity is missing the `What-If Reader` role on that resource group, or the assignment has not propagated yet (step 7). |
+| **Deploy application** reports a rollback | The new revision never reported its commit on `/health` or failed `/health/ready`, so the previous image was redeployed. Read the failed revision's console logs (Container App > Revisions, or the Log Analytics workspace), fix, and release again. |
 | **Run database migrations** fails | Open the job `caj-adp-<env>-migrate` in the Azure portal, go to **Execution history** and read the console logs of the failed execution (they are also in the environment's Log Analytics workspace). A failed migration is rolled back and the running API is not changed. |
 | Vault name already in use after `destroy.ps1` | The vault is soft-deleted. Purge it (`az keyvault purge --name <name>`), or for a purge-protected vault recover it with `az keyvault recover --name <name>`. |
