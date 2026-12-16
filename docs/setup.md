@@ -182,7 +182,9 @@ foreach ($scope in $Scopes) {
 
 The read-only identity gets a custom role: everything `Reader` has, plus the
 two actions what-if needs. It cannot change anything, and reading resource
-configuration does not reveal Key Vault or Container App secrets.
+configuration does not reveal Key Vault or Container App secrets. The role is
+defined at subscription level, so it can be found and removed by name, but it is
+assigned only on the two resource groups.
 
 ```powershell
 $RoleName = "What-If Reader ($ProjectName)"
@@ -194,7 +196,7 @@ $file = Join-Path $env:TEMP "what-if-reader-role.json"
     Description      = "Reads resources and previews Bicep deployments (what-if) without write access."
     Actions          = @("*/read", "Microsoft.Resources/deployments/whatIf/action", "Microsoft.Resources/deployments/validate/action")
     NotActions       = @()
-    AssignableScopes = @($Scopes)
+    AssignableScopes = @("/subscriptions/$SubscriptionId")
 } | ConvertTo-Json | Set-Content -Path $file -Encoding ascii
 
 az role definition create --role-definition "@$file"

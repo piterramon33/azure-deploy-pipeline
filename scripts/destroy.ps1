@@ -149,7 +149,7 @@ if ($RemoveIdentity) {
         }
     }
 
-    # The role is assignable to both resource groups, so it goes only when both do.
+    # Both resource groups use the role, so it goes only when both do.
     $whatIfRole = "What-If Reader ($ProjectName)"
     if ($Environment -eq 'all') {
         Write-Step "Deleting custom role $whatIfRole"

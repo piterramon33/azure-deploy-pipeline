@@ -276,7 +276,9 @@ if ([string]::IsNullOrWhiteSpace($existingRole)) {
             'Microsoft.Resources/deployments/validate/action'
         )
         NotActions       = @()
-        AssignableScopes = $scopes
+        # Subscription scope keeps the role findable and deletable by name;
+        # it is still only assigned on the two resource groups below.
+        AssignableScopes = @("/subscriptions/$SubscriptionId")
     }
     try {
         az role definition create --role-definition "@$file" --only-show-errors | Out-Null
