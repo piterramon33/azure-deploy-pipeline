@@ -20,7 +20,13 @@ items_router = APIRouter(prefix="/items", tags=["items"])
 @health_router.get("/health")
 def liveness() -> dict[str, str]:
     """Liveness probe: answers without touching the database."""
-    return {"status": "ok", "version": __version__, "environment": get_settings().environment}
+    settings = get_settings()
+    return {
+        "status": "ok",
+        "version": __version__,
+        "revision": settings.app_revision,
+        "environment": settings.environment,
+    }
 
 
 @health_router.get("/health/ready")
