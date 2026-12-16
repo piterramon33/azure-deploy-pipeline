@@ -120,21 +120,24 @@ jobs:
       matrix:
         environment: [staging, prod]
     env:
-      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      # A separate, read-only identity: pull requests run code nobody has
+      # reviewed yet, so they never get the identity that deploys.
+      AZURE_PR_CLIENT_ID: ${{ secrets.AZURE_PR_CLIENT_ID }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       BUDGET_CONTACT_EMAIL: ${{ secrets.BUDGET_CONTACT_EMAIL }}
+      ALERT_CONTACT_EMAIL: ${{ secrets.ALERT_CONTACT_EMAIL || secrets.BUDGET_CONTACT_EMAIL }}
     steps:
       # The "secrets" context is not available in "if:", so the secret is
       # mapped to an environment variable and tested from there.
       - name: Check Azure configuration
         id: gate
         run: |
-          if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_TENANT_ID" ] && [ -n "$AZURE_SUBSCRIPTION_ID" ]; then
+          if [ -n "$AZURE_PR_CLIENT_ID" ] && [ -n "$AZURE_TENANT_ID" ] && [ -n "$AZURE_SUBSCRIPTION_ID" ]; then
             echo "configured=true" >> "$GITHUB_OUTPUT"
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Azure secrets are not configured; what-if skipped. See docs/setup.md."
+            echo "::notice::AZURE_PR_CLIENT_ID is not configured; what-if skipped. See docs/setup.md."
           fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -144,7 +147,7 @@ jobs:
         if: steps.gate.outputs.configured == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          client-id: ${{ secrets.AZURE_PR_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
@@ -156,8 +159,11 @@ jobs:
           CONTAINER_IMAGE: mcr.microsoft.com/k8se/quickstart:latest
         run: |
           status=0
+          # ProviderNoRbac: the identity can read but not write, so ARM checks
+          # read access instead of write access on each resource.
           az deployment group what-if \
             --resource-group "$RESOURCE_GROUP" \
+            --validation-level ProviderNoRbac \
             --parameters "infra/parameters/${{ matrix.environment }}.bicepparam" \
             > what-if.txt 2>&1 || status=$?
           cat what-if.txt

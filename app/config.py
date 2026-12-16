@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     environment: str = "local"
+    # Build identifier (the git commit of the image). /health reports it so the
+    # pipeline can tell which revision is actually answering.
+    app_revision: str = "local"
 
     db_host: str = "localhost"
     db_port: int = 5432

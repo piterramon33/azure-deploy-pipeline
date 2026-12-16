@@ -59,6 +59,13 @@ param budgetStartDate string
 @description('E-mail that receives budget alerts. Empty skips the budget (some offer types do not support budgets).')
 param budgetContactEmail string = ''
 
+@description('E-mail that receives health alerts (HTTP 5xx, restarts). Empty: alerts fire in the portal only.')
+param alertContactEmail string = ''
+
+@description('HTTP 5xx responses in 5 minutes above which an alert fires.')
+@minValue(0)
+param serverErrorThreshold int = 5
+
 @description('Additional tags merged into the default set.')
 param extraTags object = {}
 
@@ -190,6 +197,8 @@ module containerApp 'modules/containerapp.bicep' = if (deployImage && deployApp)
     identityId: identity.outputs.id
     identityClientId: identity.outputs.clientId
     environmentName: environmentName
+    // The image tag is the git commit; /health reports it after the rollout.
+    revision: last(split(containerImage, ':'))
     databaseHost: postgres.outputs.fqdn
     databaseName: postgres.outputs.databaseName
     // With Entra authentication the PostgreSQL role is named after the identity.
@@ -199,6 +208,17 @@ module containerApp 'modules/containerapp.bicep' = if (deployImage && deployApp)
     maxReplicas: maxReplicas
     cpu: containerCpu
     memory: containerMemory
+  }
+}
+
+module alerts 'modules/alerts.bicep' = if (deployImage && deployApp) {
+  name: 'alerts'
+  params: {
+    namePrefix: baseName
+    tags: tags
+    containerAppId: containerApp!.outputs.id
+    contactEmail: alertContactEmail
+    serverErrorThreshold: serverErrorThreshold
   }
 }
 

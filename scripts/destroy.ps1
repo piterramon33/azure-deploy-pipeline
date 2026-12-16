@@ -10,8 +10,9 @@
          which is the default for prod: that vault disappears by itself after
          the 7-day retention period).
 
-    With -RemoveIdentity it also deletes the app registration used by GitHub
-    Actions, which invalidates the federated credentials.
+    With -RemoveIdentity it also deletes the two app registrations used by
+    GitHub Actions, which invalidates the federated credentials, and, with
+    -Environment all, the "What-If Reader" custom role.
 
     Written for Windows PowerShell 5.1 and PowerShell 7.
 
@@ -35,7 +36,9 @@ param(
 
     [string]$AppRegistrationName = 'github-azure-deploy-pipeline',
 
-    # Also delete the Entra app registration created by bootstrap.ps1.
+    [string]$PullRequestAppRegistrationName = 'github-azure-deploy-pipeline-pr',
+
+    # Also delete the Entra app registrations (and custom role) created by bootstrap.ps1.
     [switch]$RemoveIdentity,
 
     # Skip the interactive confirmation.
@@ -81,7 +84,10 @@ foreach ($resourceGroup in $resourceGroups) {
     Write-Host "  - resource group $resourceGroup and everything in it (database included)"
 }
 if ($RemoveIdentity) {
-    Write-Host "  - app registration $AppRegistrationName"
+    Write-Host "  - app registrations $AppRegistrationName and $PullRequestAppRegistrationName"
+    if ($Environment -eq 'all') {
+        Write-Host "  - custom role What-If Reader ($ProjectName)"
+    }
 }
 
 if (-not $Force) {
@@ -128,17 +134,38 @@ foreach ($resourceGroup in $resourceGroups) {
 # --- Identity (optional) ----------------------------------------------------
 
 if ($RemoveIdentity) {
-    Write-Step "Deleting app registration $AppRegistrationName"
+    foreach ($name in @($AppRegistrationName, $PullRequestAppRegistrationName)) {
+        Write-Step "Deleting app registration $name"
 
-    $clientId = az ad app list --display-name $AppRegistrationName --query '[0].appId' --output tsv
-    Assert-LastExitCode 'query app registrations'
-    if ([string]::IsNullOrWhiteSpace($clientId)) {
-        Write-Host '  not found, skipping'
+        $clientId = az ad app list --display-name $name --query '[0].appId' --output tsv
+        Assert-LastExitCode 'query app registrations'
+        if ([string]::IsNullOrWhiteSpace($clientId)) {
+            Write-Host '  not found, skipping'
+        }
+        else {
+            az ad app delete --id $clientId --only-show-errors
+            Assert-LastExitCode "delete the app registration $name"
+            Write-Host '  deleted (role assignments on deleted resource groups went with them)'
+        }
+    }
+
+    # Both resource groups use the role, so it goes only when both do.
+    $whatIfRole = "What-If Reader ($ProjectName)"
+    if ($Environment -eq 'all') {
+        Write-Step "Deleting custom role $whatIfRole"
+        $roleId = az role definition list --name $whatIfRole --custom-role-only true --query '[0].name' --output tsv
+        Assert-LastExitCode 'query custom roles'
+        if ([string]::IsNullOrWhiteSpace($roleId)) {
+            Write-Host '  not found, skipping'
+        }
+        else {
+            az role definition delete --name $whatIfRole --custom-role-only true --only-show-errors
+            Assert-LastExitCode "delete custom role $whatIfRole"
+            Write-Host '  deleted'
+        }
     }
     else {
-        az ad app delete --id $clientId --only-show-errors
-        Assert-LastExitCode 'delete the app registration'
-        Write-Host '  deleted (role assignments on deleted resource groups went with them)'
+        Write-Host "Custom role $whatIfRole kept: the other environment may still use it."
     }
 }
 
