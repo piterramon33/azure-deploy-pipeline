@@ -76,6 +76,7 @@ jobs:
       RESOURCE_GROUP: ${{ vars.STAGING_RESOURCE_GROUP || 'rg-adp-staging' }}
       PARAMETERS: infra/parameters/staging.bicepparam
       BUDGET_CONTACT_EMAIL: ${{ secrets.BUDGET_CONTACT_EMAIL }}
+      ALERT_CONTACT_EMAIL: ${{ secrets.ALERT_CONTACT_EMAIL || secrets.BUDGET_CONTACT_EMAIL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -92,12 +93,13 @@ jobs:
         env:
           CONTAINER_IMAGE: ""
         run: |
-          registry=$(az deployment group create \
+          outputs=$(az deployment group create \
             --resource-group "$RESOURCE_GROUP" \
             --name "infra-${GITHUB_SHA::7}" \
             --parameters "$PARAMETERS" \
-            --query properties.outputs.registryName.value --output tsv)
-          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+            --query properties.outputs --output json)
+          echo "registry=$(jq -r .registryName.value <<< "$outputs")" >> "$GITHUB_OUTPUT"
+          echo "app=$(jq -r .containerAppName.value <<< "$outputs")" >> "$GITHUB_OUTPUT"
 
       - name: Build and push image
         id: image
@@ -155,26 +157,16 @@ jobs:
           echo "::error::Migration job execution $execution did not finish within 10 minutes"
           exit 1
 
-      # Pass 3: the new API revision, against the migrated database.
+      # Pass 3: the new API revision, against the migrated database. The
+      # script waits until /health reports this commit and /health/ready
+      # passes; otherwise it redeploys the image that was running and fails.
       - name: Deploy application
         id: deploy
         env:
           CONTAINER_IMAGE: ${{ steps.image.outputs.image }}
-        run: |
-          fqdn=$(az deployment group create \
-            --resource-group "$RESOURCE_GROUP" \
-            --name "app-${GITHUB_SHA::7}" \
-            --parameters "$PARAMETERS" \
-            --query properties.outputs.containerAppFqdn.value --output tsv)
-          echo "fqdn=$fqdn" >> "$GITHUB_OUTPUT"
-
-      - name: Smoke test
-        env:
-          FQDN: ${{ steps.deploy.outputs.fqdn }}
-        run: |
-          # Generous retries: the app may be starting from zero replicas.
-          curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors \
-            "https://$FQDN/health/ready"
+          APP_NAME: ${{ steps.infra.outputs.app }}
+          DEPLOYMENT_NAME: app-${{ github.sha }}
+        run: bash .github/scripts/deploy-app.sh
 
   deploy-production:
     name: Deploy to production
@@ -193,6 +185,7 @@ jobs:
       RESOURCE_GROUP: ${{ vars.PROD_RESOURCE_GROUP || 'rg-adp-prod' }}
       PARAMETERS: infra/parameters/prod.bicepparam
       BUDGET_CONTACT_EMAIL: ${{ secrets.BUDGET_CONTACT_EMAIL }}
+      ALERT_CONTACT_EMAIL: ${{ secrets.ALERT_CONTACT_EMAIL || secrets.BUDGET_CONTACT_EMAIL }}
       STAGING_REGISTRY: ${{ needs.deploy-staging.outputs.registry }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -209,12 +202,13 @@ jobs:
         env:
           CONTAINER_IMAGE: ""
         run: |
-          registry=$(az deployment group create \
+          outputs=$(az deployment group create \
             --resource-group "$RESOURCE_GROUP" \
             --name "infra-${GITHUB_SHA::7}" \
             --parameters "$PARAMETERS" \
-            --query properties.outputs.registryName.value --output tsv)
-          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+            --query properties.outputs --output json)
+          echo "registry=$(jq -r .registryName.value <<< "$outputs")" >> "$GITHUB_OUTPUT"
+          echo "app=$(jq -r .containerAppName.value <<< "$outputs")" >> "$GITHUB_OUTPUT"
 
       # Build once, promote the same artifact: production receives the exact
       # image that was tested in staging instead of a rebuild.
@@ -274,22 +268,13 @@ jobs:
           echo "::error::Migration job execution $execution did not finish within 10 minutes"
           exit 1
 
-      # Pass 3: the new API revision, against the migrated database.
+      # Pass 3: the new API revision, against the migrated database. The
+      # script waits until /health reports this commit and /health/ready
+      # passes; otherwise it redeploys the image that was running and fails.
       - name: Deploy application
         id: deploy
         env:
           CONTAINER_IMAGE: ${{ steps.image.outputs.image }}
-        run: |
-          fqdn=$(az deployment group create \
-            --resource-group "$RESOURCE_GROUP" \
-            --name "app-${GITHUB_SHA::7}" \
-            --parameters "$PARAMETERS" \
-            --query properties.outputs.containerAppFqdn.value --output tsv)
-          echo "fqdn=$fqdn" >> "$GITHUB_OUTPUT"
-
-      - name: Smoke test
-        env:
-          FQDN: ${{ steps.deploy.outputs.fqdn }}
-        run: |
-          curl --fail --silent --show-error --retry 12 --retry-delay 10 --retry-all-errors \
-            "https://$FQDN/health/ready"
+          APP_NAME: ${{ steps.infra.outputs.app }}
+          DEPLOYMENT_NAME: app-${{ github.sha }}
+        run: bash .github/scripts/deploy-app.sh

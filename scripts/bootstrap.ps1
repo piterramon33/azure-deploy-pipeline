@@ -7,11 +7,14 @@
     Automates docs/setup.md. The script:
       1. registers the resource providers the template needs;
       2. creates one resource group per environment (staging and prod);
-      3. creates a Microsoft Entra app registration + service principal;
+      3. creates two Microsoft Entra app registrations: one that deploys, and a
+         read-only one for pull-request what-ifs;
       4. adds federated credentials (OIDC) for the GitHub repository;
-      5. grants that identity access to the two resource groups only;
+      5. grants both identities access to the two resource groups only
+         (the pull-request identity through a read-only custom role);
       6. optionally stores the IDs as GitHub secrets and creates the
-         "staging" and "production" environments (needs the GitHub CLI).
+         "staging" and "production" environments, both restricted to the main
+         branch (needs the GitHub CLI).
 
     It does NOT deploy the application. The first deployment happens when
     the Deploy workflow runs after the secrets exist.
@@ -43,6 +46,9 @@ param(
 
     [string]$AppRegistrationName = 'github-azure-deploy-pipeline',
 
+    # Read-only identity used by pull requests.
+    [string]$PullRequestAppRegistrationName = 'github-azure-deploy-pipeline-pr',
+
     # Receives the budget alerts. Leave empty to skip the budget.
     [string]$BudgetContactEmail = '',
 
@@ -64,6 +70,74 @@ function Assert-LastExitCode {
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to $Action (exit code $LASTEXITCODE)."
     }
+}
+
+function Get-OrCreateApplication {
+    # Returns @{ ClientId; PrincipalId } for an app registration and its
+    # service principal, creating either one if it does not exist yet.
+    param([string]$DisplayName)
+    $appId = az ad app list --display-name $DisplayName --query '[0].appId' --output tsv
+    Assert-LastExitCode "query app registration $DisplayName"
+    if ([string]::IsNullOrWhiteSpace($appId)) {
+        $appId = az ad app create --display-name $DisplayName --query appId --output tsv
+        Assert-LastExitCode "create app registration $DisplayName"
+        Write-Host "  created $DisplayName"
+    }
+    else {
+        Write-Host "  reusing existing $DisplayName"
+    }
+    $objectId = az ad sp list --filter "appId eq '$appId'" --query '[0].id' --output tsv
+    Assert-LastExitCode "query the service principal of $DisplayName"
+    if ([string]::IsNullOrWhiteSpace($objectId)) {
+        $objectId = az ad sp create --id $appId --query id --output tsv
+        Assert-LastExitCode "create the service principal of $DisplayName"
+    }
+    return @{ ClientId = $appId; PrincipalId = $objectId }
+}
+
+function Add-FederatedCredential {
+    param([string]$ClientId, [string]$Name, [string]$Subject)
+    $existingRaw = az ad app federated-credential list --id $ClientId --query '[].name' --output tsv
+    Assert-LastExitCode 'list federated credentials'
+    if (@($existingRaw | Where-Object { $_ }) -contains $Name) {
+        Write-Host "  $Name already exists"
+        return
+    }
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) "federated-credential-$Name.json"
+    Write-JsonFile -Path $file -Value @{
+        name        = $Name
+        issuer      = 'https://token.actions.githubusercontent.com'
+        subject     = $Subject
+        description = 'GitHub Actions OIDC for azure-deploy-pipeline'
+        audiences   = @('api://AzureADTokenExchange')
+    }
+    try {
+        az ad app federated-credential create --id $ClientId --parameters "@$file" --only-show-errors | Out-Null
+        Assert-LastExitCode "create federated credential $Name"
+    }
+    finally {
+        Remove-Item -Path $file -ErrorAction SilentlyContinue
+    }
+    Write-Host "  $Subject"
+}
+
+function Set-RoleAssignment {
+    # Retries: a custom role that was just created takes a little while to
+    # become assignable.
+    param([string]$PrincipalId, [string]$Role, [string]$Scope)
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        az role assignment create `
+            --assignee-object-id $PrincipalId `
+            --assignee-principal-type ServicePrincipal `
+            --role $Role `
+            --scope $Scope `
+            --only-show-errors | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            return
+        }
+        Start-Sleep -Seconds 15
+    }
+    throw "Failed to assign $Role on $Scope."
 }
 
 function Write-JsonFile {
@@ -131,87 +205,93 @@ foreach ($environment in $environments) {
     Write-Host "  $($environment.ResourceGroup) ($Location)"
 }
 
-# --- 3. App registration and service principal ------------------------------
+# --- 3. App registrations and service principals ----------------------------
 
-Write-Step 'Creating the Microsoft Entra app registration'
+Write-Step 'Creating the Microsoft Entra app registrations'
 
-$clientId = az ad app list --display-name $AppRegistrationName --query '[0].appId' --output tsv
-Assert-LastExitCode 'query app registrations'
-if ([string]::IsNullOrWhiteSpace($clientId)) {
-    $clientId = az ad app create --display-name $AppRegistrationName --query appId --output tsv
-    Assert-LastExitCode 'create the app registration'
-    Write-Host "  created $AppRegistrationName"
-}
-else {
-    Write-Host "  reusing existing $AppRegistrationName"
-}
+$deployApp = Get-OrCreateApplication -DisplayName $AppRegistrationName
+$clientId = $deployApp.ClientId
+$principalId = $deployApp.PrincipalId
 
-$principalId = az ad sp list --filter "appId eq '$clientId'" --query '[0].id' --output tsv
-Assert-LastExitCode 'query service principals'
-if ([string]::IsNullOrWhiteSpace($principalId)) {
-    $principalId = az ad sp create --id $clientId --query id --output tsv
-    Assert-LastExitCode 'create the service principal'
-}
+$pullRequestApp = Get-OrCreateApplication -DisplayName $PullRequestAppRegistrationName
+$pullRequestClientId = $pullRequestApp.ClientId
+$pullRequestPrincipalId = $pullRequestApp.PrincipalId
 
 # --- 4. Federated credentials (OIDC) ----------------------------------------
 
 Write-Step 'Adding federated credentials'
 
 # Each subject is one exact situation in which GitHub may obtain a token.
-$subjects = @(
-    @{ Name = 'github-env-staging'; Subject = "repo:${GitHubRepo}:environment:staging" },
-    @{ Name = 'github-env-production'; Subject = "repo:${GitHubRepo}:environment:production" },
-    @{ Name = 'github-pull-request'; Subject = "repo:${GitHubRepo}:pull_request" }
-)
+# Deployments: only jobs running in a GitHub environment, which step 6
+# restricts to the main branch.
+Add-FederatedCredential -ClientId $clientId -Name 'github-env-staging' `
+    -Subject "repo:${GitHubRepo}:environment:staging"
+Add-FederatedCredential -ClientId $clientId -Name 'github-env-production' `
+    -Subject "repo:${GitHubRepo}:environment:production"
 
-$existingRaw = az ad app federated-credential list --id $clientId --query '[].name' --output tsv
+# Pull requests: only the read-only identity.
+Add-FederatedCredential -ClientId $pullRequestClientId -Name 'github-pull-request' `
+    -Subject "repo:${GitHubRepo}:pull_request"
+
+# Earlier versions of this script gave pull requests the deploying identity.
+$legacyRaw = az ad app federated-credential list --id $clientId --query "[?name=='github-pull-request'].id" --output tsv
 Assert-LastExitCode 'list federated credentials'
-$existing = @($existingRaw | Where-Object { $_ })
-
-foreach ($entry in $subjects) {
-    if ($existing -contains $entry.Name) {
-        Write-Host "  $($entry.Name) already exists"
-        continue
-    }
-    $file = Join-Path ([System.IO.Path]::GetTempPath()) "federated-credential-$($entry.Name).json"
-    Write-JsonFile -Path $file -Value @{
-        name        = $entry.Name
-        issuer      = 'https://token.actions.githubusercontent.com'
-        subject     = $entry.Subject
-        description = 'GitHub Actions OIDC for azure-deploy-pipeline'
-        audiences   = @('api://AzureADTokenExchange')
-    }
-    try {
-        az ad app federated-credential create --id $clientId --parameters "@$file" --only-show-errors | Out-Null
-        Assert-LastExitCode "create federated credential $($entry.Name)"
-    }
-    finally {
-        Remove-Item -Path $file -ErrorAction SilentlyContinue
-    }
-    Write-Host "  $($entry.Subject)"
+foreach ($legacyId in @($legacyRaw | Where-Object { $_ })) {
+    az ad app federated-credential delete --id $clientId --federated-credential-id $legacyId --only-show-errors
+    Assert-LastExitCode 'remove the pull-request credential from the deploying identity'
+    Write-Host '  removed the old pull-request credential from the deploying identity'
 }
 
 # --- 5. Role assignments (resource-group scope only) ------------------------
 
 Write-Step 'Granting access to the resource groups'
 
+$scopes = @($environments | ForEach-Object { "/subscriptions/$SubscriptionId/resourceGroups/$($_.ResourceGroup)" })
+
 # Contributor deploys resources. "Role Based Access Control Administrator" is
 # needed because the template assigns AcrPull and Key Vault Secrets User to the
-# workload's managed identity. Neither role is granted on the subscription.
-$roles = @('Contributor', 'Role Based Access Control Administrator')
-
-foreach ($environment in $environments) {
-    $scope = "/subscriptions/$SubscriptionId/resourceGroups/$($environment.ResourceGroup)"
-    foreach ($role in $roles) {
-        az role assignment create `
-            --assignee-object-id $principalId `
-            --assignee-principal-type ServicePrincipal `
-            --role $role `
-            --scope $scope `
-            --only-show-errors | Out-Null
-        Assert-LastExitCode "assign $role on $($environment.ResourceGroup)"
-        Write-Host "  $role -> $($environment.ResourceGroup)"
+# workload's managed identities. Neither role is granted on the subscription.
+foreach ($scope in $scopes) {
+    foreach ($role in @('Contributor', 'Role Based Access Control Administrator')) {
+        Set-RoleAssignment -PrincipalId $principalId -Role $role -Scope $scope
+        Write-Host "  deploy: $role -> $($scope.Split('/')[-1])"
     }
+}
+
+# Pull requests: read everything, run what-if and validate, change nothing.
+# Reading control-plane metadata does not reveal Key Vault secrets (data plane)
+# or Container App secrets (a separate "list" action).
+$whatIfRole = "What-If Reader ($ProjectName)"
+$existingRole = az role definition list --name $whatIfRole --custom-role-only true --query '[0].roleName' --output tsv
+Assert-LastExitCode 'query custom roles'
+if ([string]::IsNullOrWhiteSpace($existingRole)) {
+    $file = Join-Path ([System.IO.Path]::GetTempPath()) 'what-if-reader-role.json'
+    Write-JsonFile -Path $file -Value @{
+        Name             = $whatIfRole
+        IsCustom         = $true
+        Description      = 'Reads resources and previews Bicep deployments (what-if) without write access.'
+        Actions          = @(
+            '*/read',
+            'Microsoft.Resources/deployments/whatIf/action',
+            'Microsoft.Resources/deployments/validate/action'
+        )
+        NotActions       = @()
+        # Subscription scope keeps the role findable and deletable by name;
+        # it is still only assigned on the two resource groups below.
+        AssignableScopes = @("/subscriptions/$SubscriptionId")
+    }
+    try {
+        az role definition create --role-definition "@$file" --only-show-errors | Out-Null
+        Assert-LastExitCode "create custom role $whatIfRole"
+    }
+    finally {
+        Remove-Item -Path $file -ErrorAction SilentlyContinue
+    }
+    Write-Host "  created custom role $whatIfRole"
+}
+foreach ($scope in $scopes) {
+    Set-RoleAssignment -PrincipalId $pullRequestPrincipalId -Role $whatIfRole -Scope $scope
+    Write-Host "  pull requests: $whatIfRole -> $($scope.Split('/')[-1])"
 }
 
 # --- 6. GitHub configuration (optional) -------------------------------------
@@ -221,6 +301,7 @@ if ($ConfigureGitHub) {
 
     $secrets = [ordered]@{
         AZURE_CLIENT_ID       = $clientId
+        AZURE_PR_CLIENT_ID    = $pullRequestClientId
         AZURE_TENANT_ID       = $tenantId
         AZURE_SUBSCRIPTION_ID = $SubscriptionId
     }
@@ -232,22 +313,36 @@ if ($ConfigureGitHub) {
         Assert-LastExitCode "set GitHub secret $name"
     }
 
-    gh api --method PUT "repos/$GitHubRepo/environments/staging" --silent
-    Assert-LastExitCode 'create the staging environment'
-
-    # Production requires an approval from the person running this script.
+    # Both environments accept deployments from main only. Without this, a
+    # pull request could declare "environment: staging" in a workflow it
+    # modifies and obtain a token for the deploying identity.
     $reviewerId = gh api user --jq '.id'
     Assert-LastExitCode 'read the current GitHub user'
-    $file = Join-Path ([System.IO.Path]::GetTempPath()) 'github-environment-production.json'
-    Write-JsonFile -Path $file -Value @{
-        reviewers = @(@{ type = 'User'; id = [int64]$reviewerId })
-    }
-    try {
-        gh api --method PUT "repos/$GitHubRepo/environments/production" --input $file --silent
-        Assert-LastExitCode 'create the production environment'
-    }
-    finally {
-        Remove-Item -Path $file -ErrorAction SilentlyContinue
+    foreach ($environmentName in @('staging', 'production')) {
+        $settings = @{
+            deployment_branch_policy = @{ protected_branches = $false; custom_branch_policies = $true }
+        }
+        if ($environmentName -eq 'production') {
+            # Production also waits for the person running this script.
+            $settings['reviewers'] = @(@{ type = 'User'; id = [int64]$reviewerId })
+        }
+        $file = Join-Path ([System.IO.Path]::GetTempPath()) "github-environment-$environmentName.json"
+        Write-JsonFile -Path $file -Value $settings
+        try {
+            gh api --method PUT "repos/$GitHubRepo/environments/$environmentName" --input $file --silent
+            Assert-LastExitCode "configure the $environmentName environment"
+        }
+        finally {
+            Remove-Item -Path $file -ErrorAction SilentlyContinue
+        }
+
+        $policies = gh api "repos/$GitHubRepo/environments/$environmentName/deployment-branch-policies" | ConvertFrom-Json
+        Assert-LastExitCode "read the branch policies of $environmentName"
+        if (-not (@($policies.branch_policies) | Where-Object { $_.name -eq 'main' })) {
+            gh api --method POST "repos/$GitHubRepo/environments/$environmentName/deployment-branch-policies" `
+                -f name=main -f type=branch --silent
+            Assert-LastExitCode "restrict $environmentName to main"
+        }
     }
     Write-Host '  secrets stored; environments "staging" and "production" ready'
 }
@@ -263,10 +358,13 @@ else {
     Write-Host 'Add these as repository secrets (Settings > Secrets and variables > Actions):'
     Write-Host ''
     Write-Host "  AZURE_CLIENT_ID        $clientId"
+    Write-Host "  AZURE_PR_CLIENT_ID     $pullRequestClientId"
     Write-Host "  AZURE_TENANT_ID        $tenantId"
     Write-Host "  AZURE_SUBSCRIPTION_ID  $SubscriptionId"
     Write-Host '  BUDGET_CONTACT_EMAIL   <address for budget alerts, optional>'
+    Write-Host '  ALERT_CONTACT_EMAIL    <address for health alerts, optional; defaults to the budget address>'
     Write-Host ''
-    Write-Host 'Then create the "staging" and "production" environments and add yourself as a'
-    Write-Host 'required reviewer on "production". See docs/setup.md, steps 6 and 7.'
+    Write-Host 'Then create the "staging" and "production" environments, limit both to the'
+    Write-Host 'main branch and add yourself as a required reviewer on "production".'
+    Write-Host 'See docs/setup.md, step 8.'
 }

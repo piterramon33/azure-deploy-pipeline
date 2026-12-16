@@ -13,6 +13,9 @@ param identityId string
 param identityClientId string
 
 param environmentName string
+
+@description('Build identifier reported by /health; the pipeline waits for it after a deployment.')
+param revision string
 param databaseHost string
 param databaseName string
 param databaseUser string
@@ -79,6 +82,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           }
           env: [
             { name: 'ENVIRONMENT', value: environmentName }
+            { name: 'APP_REVISION', value: revision }
             { name: 'DB_HOST', value: databaseHost }
             { name: 'DB_NAME', value: databaseName }
             { name: 'DB_USER', value: databaseUser }
@@ -127,5 +131,6 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
+output id string = app.id
 output name string = app.name
 output fqdn string = app.properties.configuration.ingress.fqdn

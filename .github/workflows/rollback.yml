@@ -1,0 +1,106 @@
+name: Rollback
+
+# Redeploys an image that was released before, without running migrations.
+# Safe as long as migrations stay backward compatible (see README, "Rollback").
+#
+# Run it from main (Actions > Rollback > Run workflow): the target environment
+# keeps its own protection rules, so a production rollback still needs a
+# reviewer's approval.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to roll back
+        type: choice
+        options: [staging, production]
+        required: true
+      revision:
+        description: Full git commit SHA of the release to go back to
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# Shares the group with Deploy: a rollback never overlaps a release.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Azure configured?
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_TENANT_ID" ] && [ -n "$AZURE_SUBSCRIPTION_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Azure secrets are not configured; nothing to roll back. See docs/setup.md."
+          fi
+
+  rollback:
+    name: Roll back ${{ inputs.environment }}
+    needs: gate
+    if: needs.gate.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: https://${{ steps.deploy.outputs.fqdn }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Inputs reach the scripts only through environment variables.
+      REVISION: ${{ inputs.revision }}
+      RESOURCE_GROUP: ${{ inputs.environment == 'production' && (vars.PROD_RESOURCE_GROUP || 'rg-adp-prod') || (vars.STAGING_RESOURCE_GROUP || 'rg-adp-staging') }}
+      PARAMETERS: infra/parameters/${{ inputs.environment == 'production' && 'prod' || 'staging' }}.bicepparam
+      BUDGET_CONTACT_EMAIL: ${{ secrets.BUDGET_CONTACT_EMAIL }}
+      ALERT_CONTACT_EMAIL: ${{ secrets.ALERT_CONTACT_EMAIL || secrets.BUDGET_CONTACT_EMAIL }}
+    steps:
+      - name: Validate revision
+        run: |
+          if ! [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::revision must be a full 40-character commit SHA"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Find the image
+        id: image
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
+          registry=$(az acr list --resource-group "$RESOURCE_GROUP" --query "[0].name" --output tsv)
+          app=$(az containerapp list --resource-group "$RESOURCE_GROUP" --query "[0].name" --output tsv)
+          if [ -z "$registry" ] || [ -z "$app" ]; then
+            echo "::error::No registry or Container App in $RESOURCE_GROUP"
+            exit 1
+          fi
+          # Fails if that commit was never released to this environment.
+          az acr repository show --name "$registry" --image "api:$REVISION" --output none
+          echo "image=$registry.azurecr.io/api:$REVISION" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy previous release
+        id: deploy
+        env:
+          CONTAINER_IMAGE: ${{ steps.image.outputs.image }}
+          APP_NAME: ${{ steps.image.outputs.app }}
+          DEPLOYMENT_NAME: rollback-${{ inputs.revision }}
+        run: bash .github/scripts/deploy-app.sh

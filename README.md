@@ -24,6 +24,7 @@ endpoint and a CRUD over PostgreSQL, so the interesting part stays in focus:
 - [Repository layout](#repository-layout)
 - [Run it locally](#run-it-locally)
 - [Deploy it to Azure](#deploy-it-to-azure)
+- [Operating it](#operating-it)
 - [Security decisions](#security-decisions)
 - [Estimated monthly cost](#estimated-monthly-cost)
 - [Destroy everything](#destroy-everything)
@@ -65,6 +66,7 @@ flowchart LR
     appi --> law
     cae -->|console and system logs| law
     budget -. watches cost of .-> rg
+    alerts["Metric alerts<br/>5xx, restarts"] -. watch .-> app
 ```
 
 What each piece is for:
@@ -79,6 +81,7 @@ What each piece is for:
 | PostgreSQL Flexible Server | Data | Cheapest SKU (B1ms, 32 GB); password authentication disabled |
 | Key Vault | Secrets | RBAC authorization; holds the Application Insights connection string |
 | Log Analytics + App Insights | Observability | 30-day retention, 1 GB/day ingestion cap |
+| Metric alerts + action group | Health | E-mail when the API returns HTTP 5xx or a replica keeps restarting |
 | Budget | Cost guardrail | Alerts at 80 % actual and 100 % forecast |
 
 Every taggable resource carries `project`, `environment`, `managedBy` and
@@ -111,7 +114,7 @@ flowchart TD
         s3 --> s3a["Bicep: migration job"]
         s3a --> s3b["Run migrations<br/>(job must succeed)"]
         s3b --> s4["Bicep: Container App"]
-        s4 --> s5["Smoke test /health/ready"]
+        s4 --> s5["Wait for the new revision,<br/>/health/ready; else roll back"]
     end
 
     s5 --> approval{{"Manual approval<br/>(required reviewers)"}}
@@ -123,15 +126,16 @@ flowchart TD
         p3 --> p3a["Bicep: migration job"]
         p3a --> p3b["Run migrations<br/>(job must succeed)"]
         p3b --> p4["Bicep: Container App"]
-        p4 --> p5["Smoke test /health/ready"]
+        p4 --> p5["Wait for the new revision,<br/>/health/ready; else roll back"]
     end
 ```
 
 | Trigger | What runs |
 | --- | --- |
-| Pull request | Lint, tests, Docker build with a Trivy vulnerability scan, `bicep lint` + `bicep build`, and a `what-if` against both environments posted to the job summary. CodeQL analyzes the Python code and the workflows in a separate workflow |
+| Pull request | Lint, tests, Docker build with a Trivy vulnerability scan, `bicep lint` + `bicep build`, and a `what-if` against both environments posted to the job summary, run with a read-only identity. CodeQL analyzes the Python code and the workflows in a separate workflow |
 | Push to `main` | The same checks, then build, push and deploy to staging |
 | After staging succeeds | Production waits for an approval, then receives the *same image* that passed staging |
+| Manual: **Rollback** | Redeploys an earlier release to staging or production (production still needs an approval) |
 
 **Safe by default.** Until the repository secrets exist, a `gate` job reports
 "not configured" and both deploy jobs are *skipped*, not failed. The what-if
@@ -164,11 +168,12 @@ infra/
   main.bicep            Composition root for one environment
   modules/              identity, monitoring, registry, keyvault, postgres,
                         containerapp-environment, containerapp,
-                        migration-job, budget
+                        migration-job, alerts, budget
   parameters/           staging.bicepparam, prod.bicepparam
 requirements*.in        Direct dependencies; requirements*.txt are the generated lockfiles
 .github/workflows/      ci.yml (PR checks), deploy.yml (staging -> production),
-                        codeql.yml (static analysis)
+                        rollback.yml (manual), codeql.yml (static analysis)
+.github/scripts/        deploy-app.sh: deploy, verify and roll back the API
 .github/dependabot.yml  Automated dependency updates
 scripts/                bootstrap.ps1, destroy.ps1 (Windows PowerShell)
 docs/setup.md           OIDC and federated credential walkthrough
@@ -281,26 +286,78 @@ uv pip compile --universal --python-version 3.13 requirements-dev.in -c requirem
    ```
 
 3. Confirm that the `production` environment has **required reviewers**
-   (Settings > Environments). That rule is the manual approval.
+   (Settings > Environments). That rule is the manual approval. Both
+   environments should also be limited to the `main` branch.
 4. Push to `main`, or start the **Deploy** workflow manually.
 
-`bootstrap.ps1` creates the resource groups, the app registration, the
-federated credentials and the role assignments. It never deploys the app.
+`bootstrap.ps1` creates the resource groups, the two app registrations
+(deploying and read-only), the federated credentials and the role assignments.
+It never deploys the app.
 
 Configuration the pipeline reads:
 
 | Name | Kind | Required | Purpose |
 | --- | --- | --- | --- |
-| `AZURE_CLIENT_ID` | Secret | Yes | App registration (client) ID |
+| `AZURE_CLIENT_ID` | Secret | Yes | Client ID of the deploying app registration |
+| `AZURE_PR_CLIENT_ID` | Secret | No | Client ID of the read-only app registration; enables what-if on pull requests |
 | `AZURE_TENANT_ID` | Secret | Yes | Microsoft Entra tenant ID |
 | `AZURE_SUBSCRIPTION_ID` | Secret | Yes | Target subscription |
 | `BUDGET_CONTACT_EMAIL` | Secret | No | Enables the budget and receives its alerts |
+| `ALERT_CONTACT_EMAIL` | Secret | No | Receives the health alerts; defaults to `BUDGET_CONTACT_EMAIL` |
 | `STAGING_RESOURCE_GROUP` | Variable | No | Defaults to `rg-adp-staging` |
 | `PROD_RESOURCE_GROUP` | Variable | No | Defaults to `rg-adp-prod` |
 
 Per-environment sizing lives in
 [`infra/parameters/`](infra/parameters): replicas, CPU and memory, database
 SKU, log retention, purge protection and the budget amount.
+
+## Operating it
+
+### Health alerts
+
+Two metric alerts watch the Container App, on platform metrics that cost
+nothing to collect ([`infra/modules/alerts.bicep`](infra/modules/alerts.bicep)):
+
+| Alert | Fires when | Severity |
+| --- | --- | --- |
+| `alert-adp-<env>-5xx` | More HTTP 5xx responses in 5 minutes than `serverErrorThreshold` (10 in staging, 5 in prod) | 1 |
+| `alert-adp-<env>-restarts` | A live replica has restarted more than twice since it started: a crash loop or a failing liveness probe. The metric is cumulative per replica, so the alert stays active until that replica is replaced (next revision or scale-in) | 2 |
+
+They e-mail `ALERT_CONTACT_EMAIL`, or the budget address when that is not set.
+Without either, the alerts still fire and show under **Monitor > Alerts**. An
+app scaled to zero sends no metrics, so idle periods never alert. Both resolve
+by themselves once the condition clears.
+
+### Automatic rollback
+
+In single-revision mode the previous revision keeps answering until the new one
+is ready, so a plain smoke test could pass against the old version. The deploy
+step ([`.github/scripts/deploy-app.sh`](.github/scripts/deploy-app.sh)) waits
+until `/health` reports the commit being released, then calls `/health/ready`.
+If the deployment or either check fails, it redeploys the image that was
+running before and still fails the job, so a broken release never stays live
+and never goes unnoticed.
+
+### Manual rollback
+
+To go back to an earlier release, for example after a bug that the health
+checks did not catch, run the **Rollback** workflow from `main`
+(Actions > Rollback > Run workflow) with the environment and the full commit
+SHA of the release, or from the terminal:
+
+```powershell
+gh workflow run rollback.yml --repo <owner>/<repo> -f environment=production -f revision=<full-commit-sha>
+```
+
+The image must already be in that environment's registry: every release tag is
+kept. The rollback redeploys the API only and **never runs migrations**, so the
+database stays at the newer schema. That is safe only because migrations are
+backward compatible (expand first, contract in a later release). A rollback to
+production needs the same approval as a deployment.
+
+Rollback shares the Deploy workflow's concurrency group, so the two never run
+at the same time. A Deploy run that is waiting for the production approval
+holds that group: reject or cancel it first, or the rollback waits behind it.
 
 ## Security decisions
 
@@ -329,6 +386,14 @@ SKU, log retention, purge protection and the budget amount.
 
 - The pipeline identity has `Contributor` and `Role Based Access Control
   Administrator` on the two resource groups, and nothing on the subscription.
+- Pull requests use a second, read-only identity: a custom role with `*/read`
+  plus `deployments/whatIf` and `deployments/validate`, and what-if runs with
+  `--validation-level ProviderNoRbac`. Code under review can preview changes
+  but cannot deploy or modify anything (see *Known trade-offs* for what it can
+  read).
+- The deploying identity trusts only jobs in the `staging` and `production`
+  GitHub environments, and both environments accept the `main` branch only.
+  A pull request that edits a workflow to claim an environment is refused.
 - Key Vault uses Azure RBAC rather than access policies. Secrets are written by
   the ARM deployment, so not even the pipeline has data-plane write access.
 - Workflows declare `permissions: contents: read`; only the jobs that log in to
@@ -382,7 +447,8 @@ light traffic. Prices change and vary by region: confirm with the
 | Container Apps, consumption | Scale to zero; the monthly free grant covers light use | ~$0 |
 | Log Analytics + Application Insights | First 5 GB per month are free | ~$0 |
 | Key Vault, standard | Per 10,000 operations | < $0.10 |
-| Managed identity, budget | Free | $0 |
+| Metric alerts | 2 alerts, ~$0.10 each | ~$0.20 |
+| Managed identity, budget, action group e-mails | Free | $0 |
 | **Total** | | **~$21** |
 
 Both environments together: **roughly $42 per month**. The budgets are set
@@ -414,8 +480,9 @@ The script asks you to type `destroy`, then:
 
 1. deletes the resource groups, and with them every resource and budget;
 2. purges the soft-deleted Key Vaults so their names are released;
-3. with `-RemoveIdentity`, deletes the app registration and therefore its
-   federated credentials.
+3. with `-RemoveIdentity`, deletes both app registrations and therefore their
+   federated credentials, and with `-Environment all` also the
+   `What-If Reader` custom role.
 
 Options: `-Environment staging` or `-Environment prod` removes one environment;
 `-Force` skips the confirmation.
@@ -442,9 +509,11 @@ real system, consider:
   firewall only admits traffic originating inside Azure. The stricter design is
   a VNet-integrated Container Apps environment with private endpoints, which
   adds cost and complexity.
-- **One pipeline identity.** The same app registration serves pull-request
-  what-ifs and deployments. A separate identity for pull requests would limit
-  what a malicious branch could do.
+- **Read access for pull requests.** The what-if identity has `*/read` on both
+  groups: resource configuration, deployment parameters (which include the
+  alert and budget e-mail addresses), Log Analytics queries and registry pulls.
+  It cannot read Key Vault secrets or change anything. Anyone who can push a
+  branch to this repository can use it; forks cannot.
 - **Migrations must stay backward compatible.** The migration job runs while
   the previous API version is still serving. Changes such as dropping or
   renaming a column need two releases (expand, then contract).
