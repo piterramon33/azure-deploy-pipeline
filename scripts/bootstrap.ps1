@@ -233,6 +233,27 @@ Add-FederatedCredential -ClientId $clientId -Name 'github-env-production' `
 Add-FederatedCredential -ClientId $pullRequestClientId -Name 'github-pull-request' `
     -Subject "repo:${GitHubRepo}:pull_request"
 
+# GitHub may present the subject with the owner's and repository's numeric IDs
+# ("repo:owner@123/name@456:..."), which survive renames. Trust that form too,
+# so the login works whichever format the repository uses.
+if (Get-Command gh -ErrorAction SilentlyContinue) {
+    $repository = gh api "repos/$GitHubRepo" | ConvertFrom-Json
+    Assert-LastExitCode "read the IDs of $GitHubRepo"
+    $ownerId = $repository.owner.id
+    $repoId = $repository.id
+    $owner, $repo = $GitHubRepo.Split('/')
+    $idPrefix = "repo:$owner@$ownerId/$repo@$repoId"
+    Add-FederatedCredential -ClientId $clientId -Name 'github-env-staging-ids' `
+        -Subject "${idPrefix}:environment:staging"
+    Add-FederatedCredential -ClientId $clientId -Name 'github-env-production-ids' `
+        -Subject "${idPrefix}:environment:production"
+    Add-FederatedCredential -ClientId $pullRequestClientId -Name 'github-pull-request-ids' `
+        -Subject "${idPrefix}:pull_request"
+}
+else {
+    Write-Warning 'GitHub CLI not found: only the name-based subjects were added. See docs/setup.md, step 6.'
+}
+
 # Earlier versions of this script gave pull requests the deploying identity.
 $legacyRaw = az ad app federated-credential list --id $clientId --query "[?name=='github-pull-request'].id" --output tsv
 Assert-LastExitCode 'list federated credentials'
