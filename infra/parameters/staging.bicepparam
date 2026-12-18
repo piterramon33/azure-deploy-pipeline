@@ -6,6 +6,12 @@ using '../main.bicep'
 
 param environmentName = 'staging'
 
+// Where the resources run (the resource group's own region is only metadata).
+// Not every region offers every service to every subscription; free-trial
+// subscriptions, for example, may lack PostgreSQL Flexible Server in some
+// regions and allow one Container Apps environment per region.
+param location = 'centralus'
+
 param containerImage = readEnvironmentVariable('CONTAINER_IMAGE', '')
 // The pipeline sets DEPLOY_APP=false to deploy and run the migration job first.
 param deployApp = bool(readEnvironmentVariable('DEPLOY_APP', 'true'))

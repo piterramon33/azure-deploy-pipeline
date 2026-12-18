@@ -54,7 +54,7 @@ Replace the placeholder values. Nothing here is written to the repository.
 ```powershell
 $SubscriptionId = "<subscription-guid>"
 $GitHubRepo     = "<owner>/<repo>"      # for example: octocat/azure-deploy-pipeline
-$Location       = "eastus2"
+$Location       = "eastus2"             # resource groups only; resources use `location` in infra/parameters/
 $ProjectName    = "adp"                 # must match projectName in infra/main.bicep
 $AppName        = "github-azure-deploy-pipeline"
 ```

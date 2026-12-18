@@ -307,9 +307,12 @@ Configuration the pipeline reads:
 | `STAGING_RESOURCE_GROUP` | Variable | No | Defaults to `rg-adp-staging` |
 | `PROD_RESOURCE_GROUP` | Variable | No | Defaults to `rg-adp-prod` |
 
-Per-environment sizing lives in
-[`infra/parameters/`](infra/parameters): replicas, CPU and memory, database
-SKU, log retention, purge protection and the budget amount.
+Per-environment settings live in
+[`infra/parameters/`](infra/parameters): region (staging in Central US,
+production in West US 3), replicas, CPU and memory, database SKU, log
+retention, purge protection and the budget amount. Not every region offers
+PostgreSQL Flexible Server to every subscription: list what a region offers with
+`az postgres flexible-server list-skus --location <region>` before changing it.
 
 ## Operating it
 
