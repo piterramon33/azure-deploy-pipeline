@@ -54,7 +54,7 @@ Replace the placeholder values. Nothing here is written to the repository.
 ```powershell
 $SubscriptionId = "<subscription-guid>"
 $GitHubRepo     = "<owner>/<repo>"      # for example: octocat/azure-deploy-pipeline
-$Location       = "eastus2"
+$Location       = "eastus2"             # resource groups only; resources use `location` in infra/parameters/
 $ProjectName    = "adp"                 # must match projectName in infra/main.bicep
 $AppName        = "github-azure-deploy-pipeline"
 ```
@@ -155,6 +155,22 @@ Verify:
 ```powershell
 az ad app federated-credential list --id $ClientId --query "[].{name:name, subject:subject}" --output table
 az ad app federated-credential list --id $PrClientId --query "[].{name:name, subject:subject}" --output table
+```
+
+GitHub can also present the subject with the owner's and repository's numeric
+IDs, for example `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:staging`.
+The failed login step prints the subject it presented. Add the same three
+credentials in that form as well (names ending in `-ids`); `bootstrap.ps1` does
+it automatically when the GitHub CLI is installed:
+
+```powershell
+$Repository = gh api "repos/$GitHubRepo" | ConvertFrom-Json
+$Owner, $Repo = $GitHubRepo.Split("/")
+$IdPrefix = "repo:$Owner@$($Repository.owner.id)/$Repo@$($Repository.id)"
+# Repeat the loop above with these subjects:
+#   github-env-staging-ids     "${IdPrefix}:environment:staging"     on $ClientId
+#   github-env-production-ids  "${IdPrefix}:environment:production"  on $ClientId
+#   github-pull-request-ids    "${IdPrefix}:pull_request"            on $PrClientId
 ```
 
 If an earlier setup added `github-pull-request` to the deploying app
@@ -303,7 +319,7 @@ The first run takes around 10 to 15 minutes per environment, mostly PostgreSQL.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `AADSTS70021` / `AADSTS700213`: no matching federated identity record | The token subject does not match any credential. Compare the subject printed in the failed login step with step 6: repository name, environment name and letter case must match exactly. |
+| `AADSTS70021` / `AADSTS700213`: no matching federated identity record | The token subject does not match any credential. Compare the subject printed in the failed login step with step 6: repository name, environment name and letter case must match exactly. A subject with `@<number>` after the owner and repository needs the `-ids` credentials. |
 | Deploy jobs show as **skipped** | One of the three `AZURE_*` secrets is missing. This is the intended safe default. |
 | `AuthorizationFailed` on `Microsoft.Authorization/roleAssignments/write` | The *Role Based Access Control Administrator* assignment from step 7 is missing, or has not propagated yet (wait a minute and re-run). |
 | Production deploys without asking | The `production` environment has no required reviewers (step 8). |
