@@ -36,16 +36,25 @@ deploy() { # $1 image, $2 deployment name -> prints the FQDN
 
 # Waits until /health reports the expected revision (in single-revision mode
 # the old revision keeps answering until the new one is ready) and
-# /health/ready succeeds. An empty revision skips the first check, for images
-# built before /health reported it.
+# /health/ready succeeds, then runs the smoke test against the new revision
+# (SMOKE_MODE: read-only by default, full in staging). An empty revision
+# skips the revision check and the smoke test, for images built before
+# /health reported it.
 verify() { # $1 fqdn, $2 expected revision
   local answered=""
   for _ in $(seq 1 30); do
     answered=$(curl --silent --max-time 10 "https://$1/health" | jq -r '.revision // empty' 2>/dev/null || true)
     if [ -z "$2" ] || [ "$answered" = "$2" ]; then
-      curl --fail --silent --show-error --retry 6 --retry-delay 10 --retry-all-errors \
-        "https://$1/health/ready" && echo && return 0
-      return 1
+      if ! curl --fail --silent --show-error --retry 6 --retry-delay 10 --retry-all-errors \
+        "https://$1/health/ready"; then
+        return 1
+      fi
+      echo
+      if [ -z "$2" ]; then
+        return 0
+      fi
+      EXPECTED_REVISION="$2" SMOKE_WAIT_SECONDS=60 bash "$(dirname "$0")/smoke-test.sh" "https://$1"
+      return
     fi
     sleep 10
   done

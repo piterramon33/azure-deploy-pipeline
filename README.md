@@ -174,6 +174,9 @@ requirements*.in        Direct dependencies; requirements*.txt are the generated
 .github/workflows/      ci.yml (PR checks), deploy.yml (staging -> production),
                         rollback.yml (manual), codeql.yml (static analysis)
 .github/scripts/        deploy-app.sh: deploy, verify and roll back the API
+                        smoke-test.sh: end-to-end HTTP checks of a running API
+                        azure-preflight.sh, explain-deployment-failure.sh
+                        tests/test-scripts.sh: tests for both, with a fake az
 .github/dependabot.yml  Automated dependency updates
 scripts/                bootstrap.ps1, destroy.ps1 (Windows PowerShell)
 docs/setup.md           OIDC and federated credential walkthrough
@@ -336,10 +339,30 @@ by themselves once the condition clears.
 In single-revision mode the previous revision keeps answering until the new one
 is ready, so a plain smoke test could pass against the old version. The deploy
 step ([`.github/scripts/deploy-app.sh`](.github/scripts/deploy-app.sh)) waits
-until `/health` reports the commit being released, then calls `/health/ready`.
-If the deployment or either check fails, it redeploys the image that was
-running before and still fails the job, so a broken release never stays live
-and never goes unnoticed.
+until `/health` reports the commit being released, then calls `/health/ready`
+and runs the smoke test
+([`.github/scripts/smoke-test.sh`](.github/scripts/smoke-test.sh)) against
+that revision: reads, a rejected invalid payload, and in staging a full
+create/read/update/delete cycle on one throwaway item (production only reads).
+If the deployment or any check fails, it redeploys the image that was running
+before and still fails the job, so a broken release never stays live and never
+goes unnoticed. CI runs the same smoke test against the `docker compose` stack.
+
+### Before and after provisioning
+
+Two failure modes only show up half way through a first deployment, so the
+pipeline checks for them up front.
+[`azure-preflight.sh`](.github/scripts/azure-preflight.sh) stops the job before
+anything is created when the subscription is not `Enabled` (an ended free trial
+makes it read-only and stops what is running) or the resource group is
+missing. The Container Apps environment limit (a free trial allows one in the
+whole subscription) is checked on a best-effort basis: the deploying identity
+only sees its own resource groups, so it catches production-after-staging but
+not an environment owned by another project. When provisioning still fails,
+[`explain-deployment-failure.sh`](.github/scripts/explain-deployment-failure.sh)
+replaces the generic `DeploymentFailed` with the error code of the module that
+failed and the fix for the known ones. Both are tested in CI against a fake
+`az` ([`tests/test-scripts.sh`](.github/scripts/tests/test-scripts.sh)).
 
 ### Manual rollback
 
