@@ -23,6 +23,8 @@ case "$args" in
   "account show --query state --output tsv") echo "${FAKE_STATE:-Enabled}" ;;
   "rest --method get --url /subscriptions/"*"?api-version=2022-12-01 --query state --output tsv")
     echo "${FAKE_STATE:-Enabled}" ;;
+  "rest --method get --url /subscriptions/"*"?api-version=2022-12-01 --query subscriptionPolicies.quotaId --output tsv")
+    echo "${FAKE_QUOTA_ID:-PayAsYouGo_2014-09-01}" ;;
   "group show --name "*" --output none") [ "${FAKE_RG_EXISTS:-yes}" = yes ] ;;
   "group show --name "*" --query location --output tsv") echo "eastus2" ;;
   "resource list --resource-group "*"--resource-type Microsoft.App/managedEnvironments --query length(@) --output tsv")
@@ -61,7 +63,7 @@ check() {
     failures=$((failures + 1))
   fi
 }
-reset() { unset FAKE_STATE FAKE_RG_EXISTS FAKE_ENVS_IN_RG FAKE_USAGE FAKE_ENVS_ELSEWHERE FAKE_DEPLOYMENT_EXISTS; }
+reset() { unset FAKE_STATE FAKE_RG_EXISTS FAKE_ENVS_IN_RG FAKE_USAGE FAKE_ENVS_ELSEWHERE FAKE_QUOTA_ID FAKE_DEPLOYMENT_EXISTS; }
 
 # --- azure-preflight.sh ----------------------------------------------------
 reset
@@ -83,8 +85,12 @@ reset
 check "preflight only warns when quota cannot be read" 0 \
   "Could not read the Container Apps quota" env FAKE_USAGE=forbidden bash "$scripts/azure-preflight.sh"
 reset
-check "preflight warns about environments elsewhere (free-trial limit)" 0 \
-  "allow only one in total" env FAKE_ENVS_ELSEWHERE=1 bash "$scripts/azure-preflight.sh"
+check "preflight warns about environments elsewhere on a paid subscription" 0 \
+  "subscription-wide limit" env FAKE_ENVS_ELSEWHERE=1 bash "$scripts/azure-preflight.sh"
+reset
+check "preflight stops on a free trial that already has an environment" 1 \
+  "allows ONE Container Apps environment" \
+  env FAKE_ENVS_ELSEWHERE=1 FAKE_QUOTA_ID=FreeTrial_2014-09-01 bash "$scripts/azure-preflight.sh"
 
 # --- explain-deployment-failure.sh -----------------------------------------
 # Shaped like the real failure of infra-d164a2c on 2026-12-19.

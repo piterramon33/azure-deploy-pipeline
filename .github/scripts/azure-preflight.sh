@@ -60,9 +60,17 @@ else
 fi
 
 # The regional figure does not show the subscription-wide limit: a free trial
-# allows one environment in total, wherever it is.
+# allows one environment in total, wherever it is. This identity only sees the
+# resource groups it has roles on (staging and production), so an environment
+# of another project stays invisible; this catches production-after-staging.
 others=$(az resource list --resource-type Microsoft.App/managedEnvironments \
   --query "[?resourceGroup!='$RESOURCE_GROUP'] | length(@)" --output tsv 2> /dev/null || echo 0)
 if [ "${others:-0}" -gt 0 ]; then
-  echo "::warning::This identity sees $others Container Apps environment(s) in other resource groups. Free trial subscriptions allow only one in total; if this deployment fails with MaxNumberOfGlobalEnvironmentsInSubExceeded, that is why."
+  quota_id=$(az rest --method get --url "/subscriptions/$subscription?api-version=2022-12-01" \
+    --query subscriptionPolicies.quotaId --output tsv 2> /dev/null || true)
+  if [[ "$quota_id" == FreeTrial* ]]; then
+    echo "::error title=No Container Apps environment left::This is a free trial subscription ($quota_id), which allows ONE Container Apps environment in total, and $others already exist(s) in another resource group. Delete it or upgrade the subscription."
+    exit 1
+  fi
+  echo "::warning::This identity sees $others Container Apps environment(s) in other resource groups. If this deployment fails with MaxNumberOfGlobalEnvironmentsInSubExceeded, the subscription-wide limit is the reason."
 fi

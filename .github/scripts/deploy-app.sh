@@ -45,9 +45,14 @@ verify() { # $1 fqdn, $2 expected revision
   for _ in $(seq 1 30); do
     answered=$(curl --silent --max-time 10 "https://$1/health" | jq -r '.revision // empty' 2>/dev/null || true)
     if [ -z "$2" ] || [ "$answered" = "$2" ]; then
-      curl --fail --silent --show-error --retry 6 --retry-delay 10 --retry-all-errors \
-        "https://$1/health/ready" && echo || return 1
-      [ -z "$2" ] && return 0
+      if ! curl --fail --silent --show-error --retry 6 --retry-delay 10 --retry-all-errors \
+        "https://$1/health/ready"; then
+        return 1
+      fi
+      echo
+      if [ -z "$2" ]; then
+        return 0
+      fi
       EXPECTED_REVISION="$2" SMOKE_WAIT_SECONDS=60 bash "$(dirname "$0")/smoke-test.sh" "https://$1"
       return
     fi

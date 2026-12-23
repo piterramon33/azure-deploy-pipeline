@@ -354,9 +354,11 @@ Two failure modes only show up half way through a first deployment, so the
 pipeline checks for them up front.
 [`azure-preflight.sh`](.github/scripts/azure-preflight.sh) stops the job before
 anything is created when the subscription is not `Enabled` (an ended free trial
-makes it read-only and stops what is running) or has no Container Apps
-environment left (a free trial allows one in the whole subscription). When
-provisioning still fails,
+makes it read-only and stops what is running) or the resource group is
+missing. The Container Apps environment limit (a free trial allows one in the
+whole subscription) is checked on a best-effort basis: the deploying identity
+only sees its own resource groups, so it catches production-after-staging but
+not an environment owned by another project. When provisioning still fails,
 [`explain-deployment-failure.sh`](.github/scripts/explain-deployment-failure.sh)
 replaces the generic `DeploymentFailed` with the error code of the module that
 failed and the fix for the known ones. Both are tested in CI against a fake
