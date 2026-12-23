@@ -59,7 +59,7 @@ check() {
     echo "PASS $name"
   else
     echo "FAIL $name (exit $rc, wanted $want_rc; wanted text: $want_text)"
-    sed 's/^/     | /' <<< "$out"
+    while IFS= read -r line; do printf '     | %s\n' "$line"; done <<< "$out"
     failures=$((failures + 1))
   fi
 }
