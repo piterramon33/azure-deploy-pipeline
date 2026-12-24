@@ -109,6 +109,10 @@ jobs:
         env:
           SMOKE_MODE: full
         run: bash .github/scripts/smoke-test.sh http://localhost:8000
+      # deploy-app.sh against the same stack, with a fake az: release checks,
+      # and rollback after a failed deployment, smoke test or revision check.
+      - name: Deploy and rollback tests
+        run: bash .github/scripts/tests/test-deploy-app.sh http://localhost:8000
       - name: Logs
         if: failure()
         run: docker compose logs --no-color

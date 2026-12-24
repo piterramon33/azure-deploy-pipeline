@@ -42,7 +42,9 @@ deploy() { # $1 image, $2 deployment name -> prints the FQDN
 # /health reported it.
 verify() { # $1 fqdn, $2 expected revision
   local answered=""
-  for _ in $(seq 1 30); do
+  # VERIFY_ATTEMPTS and VERIFY_INTERVAL only exist so the tests can shorten
+  # the wait; the defaults give a new revision five minutes to answer.
+  for _ in $(seq 1 "${VERIFY_ATTEMPTS:-30}"); do
     answered=$(curl --silent --max-time 10 "https://$1/health" | jq -r '.revision // empty' 2>/dev/null || true)
     if [ -z "$2" ] || [ "$answered" = "$2" ]; then
       if ! curl --fail --silent --show-error --retry 6 --retry-delay 10 --retry-all-errors \
@@ -56,7 +58,7 @@ verify() { # $1 fqdn, $2 expected revision
       EXPECTED_REVISION="$2" SMOKE_WAIT_SECONDS=60 bash "$(dirname "$0")/smoke-test.sh" "https://$1"
       return
     fi
-    sleep 10
+    sleep "${VERIFY_INTERVAL:-10}"
   done
   echo "::error::/health still reports revision '${answered:-<none>}', expected '$2'"
   return 1

@@ -18,7 +18,13 @@ subscription=$(az account show --query id --output tsv)
 state=$(az rest --method get --url "/subscriptions/$subscription?api-version=2022-12-01" \
   --query state --output tsv 2> /dev/null || az account show --query state --output tsv)
 if [ "$state" != "Enabled" ]; then
-  echo "::error title=Subscription not enabled::The subscription is '$state', not 'Enabled', so it is read-only. A free trial that ended or a reached spending limit does this. Reactivate it in the Azure portal, then run this workflow again."
+  case "$state" in
+    Warned) why="Azure has flagged it (a free trial that ended, a reached spending limit or an unpaid bill) and rejects deployments with ReadOnlyDisabledSubscription until it is fixed" ;;
+    Disabled) why="it is read-only and its running services are stopped (a free trial that ended or a reached spending limit)" ;;
+    PastDue) why="a payment is overdue" ;;
+    *) why="Azure only accepts deployments to an Enabled subscription" ;;
+  esac
+  echo "::error title=Subscription not enabled::The subscription is '$state', not 'Enabled': $why. Fix it in the Azure portal (Subscriptions), then run this workflow again."
   exit 1
 fi
 echo "ok   subscription is Enabled"
