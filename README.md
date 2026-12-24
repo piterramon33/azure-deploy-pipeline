@@ -177,6 +177,7 @@ requirements*.in        Direct dependencies; requirements*.txt are the generated
                         smoke-test.sh: end-to-end HTTP checks of a running API
                         azure-preflight.sh, explain-deployment-failure.sh
                         tests/test-scripts.sh: tests for both, with a fake az
+                        tests/test-deploy-app.sh: release and rollback tests
 .github/dependabot.yml  Automated dependency updates
 scripts/                bootstrap.ps1, destroy.ps1 (Windows PowerShell)
 docs/setup.md           OIDC and federated credential walkthrough
@@ -346,7 +347,11 @@ that revision: reads, a rejected invalid payload, and in staging a full
 create/read/update/delete cycle on one throwaway item (production only reads).
 If the deployment or any check fails, it redeploys the image that was running
 before and still fails the job, so a broken release never stays live and never
-goes unnoticed. CI runs the same smoke test against the `docker compose` stack.
+goes unnoticed. CI runs the same smoke test against the `docker compose` stack,
+then runs `deploy-app.sh` itself against that stack with a fake `az`
+([`tests/test-deploy-app.sh`](.github/scripts/tests/test-deploy-app.sh)): a
+healthy release, and a rollback after a failed deployment, a failed smoke test
+or a revision that never answers.
 
 ### Before and after provisioning
 

@@ -67,8 +67,11 @@ reset() { unset FAKE_STATE FAKE_RG_EXISTS FAKE_ENVS_IN_RG FAKE_USAGE FAKE_ENVS_E
 
 # --- azure-preflight.sh ----------------------------------------------------
 reset
-check "preflight stops on a disabled subscription" 1 \
-  "Subscription not enabled" env FAKE_STATE=Warned bash "$scripts/azure-preflight.sh"
+check "preflight stops on a Warned subscription" 1 \
+  "rejects deployments with ReadOnlyDisabledSubscription" env FAKE_STATE=Warned bash "$scripts/azure-preflight.sh"
+reset
+check "preflight stops on a Disabled subscription" 1 \
+  "running services are stopped" env FAKE_STATE=Disabled bash "$scripts/azure-preflight.sh"
 reset
 check "preflight stops when the resource group is missing" 1 \
   "Resource group missing" env FAKE_RG_EXISTS=no bash "$scripts/azure-preflight.sh"
