@@ -125,17 +125,38 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # az bicep lint exits 0 on warnings, so a property Azure would silently
+      # ignore (BCP037) used to pass. Any warning now fails the job.
       - name: Lint and compile the template
         run: |
           az bicep install
           az bicep version
-          az bicep lint --file infra/main.bicep
+          az bicep lint --file infra/main.bicep 2>&1 | tee lint.log
           az bicep build --file infra/main.bicep --stdout > /dev/null
+          if grep -E ': (Warning|Error) ' lint.log; then
+            echo "::error::Bicep reported the warnings above; fix them or disable the rule in bicepconfig.json with a reason."
+            exit 1
+          fi
       - name: Compile the parameter files
         run: |
           for env in staging prod; do
             az bicep build-params --file "infra/parameters/$env.bicepparam" --stdout > /dev/null
           done
+
+  powershell:
+    name: PowerShell lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # bootstrap.ps1 and destroy.ps1 run on the operator's machine, never in
+      # CI, so this is the only check they get before someone relies on them.
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
+          $findings = Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Warning, Error
+          $findings | Format-Table -AutoSize RuleName, Severity, ScriptName, Line, Message | Out-String -Width 300
+          if ($findings) { throw "PSScriptAnalyzer reported $($findings.Count) finding(s)." }
 
   what-if:
     # Static name: GitHub appends the matrix value itself ("What-if (staging)"),
