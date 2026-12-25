@@ -121,7 +121,7 @@ function Add-FederatedCredential {
     Write-Host "  $Subject"
 }
 
-function Set-RoleAssignment {
+function Add-RoleAssignment {
     # Retries: a custom role that was just created takes a little while to
     # become assignable.
     param([string]$PrincipalId, [string]$Role, [string]$Scope)
@@ -274,7 +274,7 @@ $scopes = @($environments | ForEach-Object { "/subscriptions/$SubscriptionId/res
 # workload's managed identities. Neither role is granted on the subscription.
 foreach ($scope in $scopes) {
     foreach ($role in @('Contributor', 'Role Based Access Control Administrator')) {
-        Set-RoleAssignment -PrincipalId $principalId -Role $role -Scope $scope
+        Add-RoleAssignment -PrincipalId $principalId -Role $role -Scope $scope
         Write-Host "  deploy: $role -> $($scope.Split('/')[-1])"
     }
 }
@@ -311,7 +311,7 @@ if ([string]::IsNullOrWhiteSpace($existingRole)) {
     Write-Host "  created custom role $whatIfRole"
 }
 foreach ($scope in $scopes) {
-    Set-RoleAssignment -PrincipalId $pullRequestPrincipalId -Role $whatIfRole -Scope $scope
+    Add-RoleAssignment -PrincipalId $pullRequestPrincipalId -Role $whatIfRole -Scope $scope
     Write-Host "  pull requests: $whatIfRole -> $($scope.Split('/')[-1])"
 }
 

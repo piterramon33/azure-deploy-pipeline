@@ -154,7 +154,7 @@ jobs:
         shell: pwsh
         run: |
           Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
-          $findings = Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Warning, Error
+          $findings = Invoke-ScriptAnalyzer -Path scripts -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
           $findings | Format-Table -AutoSize RuleName, Severity, ScriptName, Line, Message | Out-String -Width 300
           if ($findings) { throw "PSScriptAnalyzer reported $($findings.Count) finding(s)." }
 
