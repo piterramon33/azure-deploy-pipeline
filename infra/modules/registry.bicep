@@ -18,10 +18,10 @@ resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
     name: 'Basic'
   }
   properties: {
-    // No admin user and no anonymous pull: every caller authenticates with
-    // Microsoft Entra ID (the workload identity or the pipeline's OIDC login).
+    // No admin user: every caller authenticates with Microsoft Entra ID (the
+    // workload identity or the pipeline's OIDC login). Anonymous pull is off by
+    // default; this API version has no property for it, so none is set.
     adminUserEnabled: false
-    anonymousPullEnabled: false
   }
 }
 
