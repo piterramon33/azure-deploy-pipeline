@@ -153,7 +153,7 @@ jobs:
               --name "$JOB" --resource-group "$RESOURCE_GROUP" \
               --job-execution-name "$execution" \
               --query properties.status --output tsv)
-            echo "Status: $status"
+            echo "Status ($attempt/60): $status"
             case "$status" in
               Succeeded) exit 0 ;;
               Failed|Stopped|Degraded)
@@ -275,7 +275,7 @@ jobs:
               --name "$JOB" --resource-group "$RESOURCE_GROUP" \
               --job-execution-name "$execution" \
               --query properties.status --output tsv)
-            echo "Status: $status"
+            echo "Status ($attempt/60): $status"
             case "$status" in
               Succeeded) exit 0 ;;
               Failed|Stopped|Degraded)
